@@ -1,0 +1,325 @@
+"""RPC contract tests. The configured PostgreSQL database must be disposable and empty."""
+
+import json
+import os
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+
+import psycopg
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from psycopg.types.json import Jsonb
+
+from checkpoints import open_checkpointer
+from inventory_agent import build_inventory_graph, new_thread_id, read_conversation, run_turn
+from inventory_scenarios import SCENARIOS, check_scenario
+from inventory_tools import InventoryService
+
+MIGRATIONS = Path(__file__).resolve().parents[1] / "supabase" / "migrations"
+
+
+@unittest.skipUnless(os.environ.get("TEST_DATABASE_URL"), "Explicit empty TEST_DATABASE_URL is required")
+class PostgreSQLIntegrationTests(unittest.TestCase):
+    @classmethod
+    def connect(cls, **options):
+        try:
+            return psycopg.connect(os.environ["TEST_DATABASE_URL"], connect_timeout=5, **options)
+        except psycopg.Error:
+            raise RuntimeError("Could not connect to the explicitly configured test database.") from None
+
+    @classmethod
+    def setUpClass(cls):
+        with cls.connect() as conn:
+            empty = conn.execute("""
+                SELECT NOT EXISTS (
+                  SELECT FROM pg_namespace WHERE nspname <> 'public'
+                    AND nspname <> 'information_schema' AND left(nspname, 3) <> 'pg_'
+                  UNION ALL SELECT FROM pg_class WHERE relnamespace = 'public'::regnamespace
+                  UNION ALL SELECT FROM pg_proc WHERE pronamespace = 'public'::regnamespace
+                  UNION ALL SELECT FROM pg_type WHERE typnamespace = 'public'::regnamespace
+                  UNION ALL SELECT FROM pg_extension WHERE extname <> 'plpgsql'
+                )
+            """).fetchone()[0]
+            if not empty:
+                raise RuntimeError("Integration tests require an empty, disposable PostgreSQL database.")
+            roles = conn.execute("""
+                SELECT rolname FROM pg_roles
+                WHERE rolname IN ('anon','authenticated','authenticator') OR (rolname='service_role' AND rolbypassrls)
+            """).fetchall()
+            if len(roles) != 4:
+                raise RuntimeError("Set up the test-only anon, authenticated, authenticator, and BYPASSRLS service_role roles first.")
+            for migration in sorted(MIGRATIONS.glob("*.sql")):
+                conn.execute(migration.read_text(encoding="utf-8"))
+            conn.execute("GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role")
+
+    @staticmethod
+    def scalar(conn, sql, args=()):
+        return conn.execute(sql, args).fetchone()[0]
+
+    @staticmethod
+    def draft(conn, run, key, supplier, sku, quantity):
+        return conn.execute("SELECT inventory_api.inventory_draft(%s,%s,%s,%s)",
+                            (run, key, supplier, Jsonb([{"sku": sku, "quantity": quantity}]))).fetchone()[0]
+
+    def test_rpc_idempotency_receipts_permissions_and_rollback(self):
+        with self.connect(autocommit=True) as conn:
+            original = self.scalar(conn, "SELECT run_id FROM inventory.demo_state")
+            with conn.transaction(force_rollback=True):
+                run = self.scalar(conn, "SELECT inventory.reset_demo('disruption')")
+                conn.execute("SET LOCAL ROLE service_role")
+                self.assertEqual(self.scalar(conn, "SELECT inventory_api.inventory_snapshot()->>'run_id'"), str(run))
+                first = self.draft(conn, run, "test", "WEST", "PAPER", 100)
+                self.assertEqual(self.draft(conn, run, "test", "WEST", "PAPER", 100), first)
+                self.assertEqual(conn.execute(
+                    "SELECT idempotency_key, status, lines FROM inventory_api.inventory_orders(%s)", (run,)
+                ).fetchall(), [("test", "draft", [{"sku": "PAPER", "quantity": 100}])])
+                for qty, key in [(110, "test"), (101, "bad-pack"), (100.5, "bad-fraction")]:
+                    with self.assertRaises(psycopg.errors.InvalidParameterValue):
+                        with conn.transaction():
+                            self.draft(conn, run, key, "WEST", "PAPER", qty)
+                self.assertEqual(self.scalar(conn, "SELECT count(*) FROM public.inventory_receipts(%s)", (run,)), 0)
+                sent = self.scalar(conn, "SELECT public.inventory_send(%s,%s)", (run, first["id"]))
+                self.assertEqual(self.scalar(conn, "SELECT public.inventory_send(%s,%s)", (run, first["id"])), sent)
+                self.assertEqual(conn.execute("SELECT * FROM public.inventory_receipts(%s)", (run,)).fetchall(),
+                                 [("PAPER", date(2026, 3, 4), 100)])
+                for operator in ("inventory.reset_demo(text)", "inventory.receive_due(uuid)"):
+                    self.assertFalse(self.scalar(conn, "SELECT has_function_privilege(current_user,%s,'EXECUTE')",
+                                                 (operator,)))
+                conn.execute("RESET ROLE")
+                self.assertEqual(self.scalar(conn, "SELECT inventory.receive_due(%s)", (run,)), 0)
+                self.scalar(conn, "SELECT inventory.advance_clock(%s,3)", (run,))
+                self.assertEqual(self.scalar(conn, "SELECT inventory.receive_due(%s)", (run,)), 1)
+                self.assertEqual(self.scalar(conn, "SELECT inventory.receive_due(%s)", (run,)), 0)
+                self.assertEqual(self.scalar(conn, "SELECT count(*) FROM public.inventory_receipts(%s)", (run,)), 0)
+                self.assertEqual(self.scalar(conn, "SELECT on_hand FROM inventory.stock WHERE sku='PAPER'"), 260)
+                conn.execute("SET LOCAL ROLE anon")
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                    with conn.transaction():
+                        conn.execute("SELECT * FROM inventory_api.inventory_receipts(%s)", (run,))
+            self.assertEqual(self.scalar(conn, "SELECT run_id FROM inventory.demo_state"), original)
+            self.assertEqual(self.scalar(conn, "SELECT count(*) FROM inventory.purchase_orders"), 0)
+
+    def test_two_transactions_cannot_overspend(self):
+        with self.connect(autocommit=True) as coordinator:
+            run = self.scalar(coordinator, "SELECT inventory.reset_demo('budget')")
+            try:
+                def compete():
+                    with self.connect(application_name="homework5-budget-contender") as contender:
+                        contender.execute("SET LOCAL statement_timeout='10s'")
+                        contender.execute("SET LOCAL ROLE service_role")
+                        try:
+                            self.draft(contender, run, "chairs", "TECH", "CHAIRS", 50)
+                        except psycopg.errors.InvalidParameterValue as error:
+                            contender.rollback()
+                            return error.diag.message_primary
+                        return "accepted"
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    with self.connect() as first:
+                        first.execute("SET LOCAL ROLE service_role")
+                        self.assertEqual(self.draft(first, run, "toner", "TECH", "TONER", 100)["total"], 11430)
+                        second = pool.submit(compete)
+                        end = time.monotonic() + 5
+                        while time.monotonic() < end:
+                            if self.scalar(coordinator, """
+                                SELECT EXISTS (SELECT FROM pg_stat_activity
+                                WHERE application_name='homework5-budget-contender' AND wait_event_type='Lock')
+                            """):
+                                break
+                            time.sleep(0.02)
+                        else:
+                            self.fail("The competing transaction did not wait on the reservation lock.")
+                    self.assertEqual(second.result(timeout=10), "Shared budget exceeded")
+                self.assertEqual(self.scalar(coordinator, "SELECT sum(total) FROM inventory.purchase_orders"), 11430)
+            finally:
+                self.scalar(coordinator, "SELECT inventory.reset_demo('disruption')")
+
+    def test_checkpoint_reconnection_restores_tool_conversation(self):
+        class ReadClient:
+            def rpc(self, name, params):
+                return SimpleNamespace(execute=lambda: SimpleNamespace(
+                    data=real_snapshot if name == "inventory_snapshot" else []))
+
+        class ScriptedModel:
+            def __init__(self, *answers):
+                self.answers = iter(answers)
+                self.inputs = []
+
+            def bind_tools(self, tools):
+                return self
+
+            def invoke(self, messages):
+                self.inputs.append(messages)
+                return next(self.answers)
+
+        with self.connect() as conn:
+            real_snapshot = self.scalar(conn, "SELECT public.inventory_snapshot()")
+        service = InventoryService(ReadClient())
+        thread_id = new_thread_id(real_snapshot["run_id"])
+        initial_model = ScriptedModel(
+            AIMessage(content="", tool_calls=[{"name": "list_inventory", "args": {}, "id": "reconnect-read"}]),
+            AIMessage(content="Paper inventory recorded."),
+        )
+        dsn = os.environ["TEST_DATABASE_URL"]
+        with open_checkpointer(dsn) as saver:
+            graph = build_inventory_graph(service, initial_model, saver)
+            before = run_turn(graph, service, thread_id, "Remember the paper review.", emit=lambda _: None)
+        self.assertTrue(saver.conn.closed)
+
+        followup_model = ScriptedModel(AIMessage(content="I still have the paper review."))
+        with open_checkpointer(dsn) as saver:
+            graph = build_inventory_graph(service, followup_model, saver)
+            restored, pending = read_conversation(graph, thread_id, emit=lambda _: None)
+            self.assertEqual(restored, before)
+            self.assertFalse(pending)
+            self.assertEqual(followup_model.inputs, [])
+            after = run_turn(graph, service, thread_id, "What did we review?", emit=lambda _: None)
+            self.assertTrue(any(isinstance(m, ToolMessage) for m in followup_model.inputs[-1]))
+            self.assertEqual([m.content for m in after if isinstance(m, HumanMessage)],
+                             ["Remember the paper review.", "What did we review?"])
+            self.assertEqual(after[-1].content, "I still have the paper review.")
+
+    def test_five_scripted_scenarios(self):
+        """Exercise the real graph, Python tools and SQL RPCs on isolated fixtures."""
+        read_sql = {
+            "inventory_snapshot": ("SELECT inventory_api.inventory_snapshot()", (), True),
+            "inventory_orders": ("SELECT * FROM inventory_api.inventory_orders(%s)", ("p_run_id",), False),
+            "inventory_offers": ("SELECT * FROM inventory_api.inventory_offers(%s)", ("p_run_id",), False),
+            "inventory_receipts": ("SELECT * FROM inventory_api.inventory_receipts(%s)", ("p_run_id",), False),
+            "inventory_history": ("SELECT * FROM inventory_api.inventory_history(%s,%s)", ("p_run_id", "p_sku"), False),
+            "inventory_draft": ("SELECT inventory_api.inventory_draft(%s,%s,%s,%s)",
+                                ("p_run_id", "p_key", "p_supplier", "p_lines"), True),
+            "inventory_send": ("SELECT inventory_api.inventory_send(%s,%s)", ("p_run_id", "p_order_id"), True),
+            "inventory_record_decision": ("SELECT inventory_api.inventory_record_decision(%s,%s)",
+                                          ("p_run_id", "p_rationale"), True),
+        }
+        from psycopg.rows import dict_row
+
+        class SqlClient:
+            def rpc(self, name, params):
+                def execute():
+                    stmt, keys, scalar = read_sql[name]
+                    values = [Jsonb(params[key]) if key == "p_lines" else params[key] for key in keys]
+                    with self_connect(row_factory=dict_row) as conn:
+                        conn.execute("SET LOCAL ROLE service_role")
+                        rows = conn.execute(stmt, values).fetchall()
+                        result = next(iter(rows[0].values())) if scalar else rows
+                        # Match the wire's JSON-compatible dates, UUIDs, and numeric text.
+                        return SimpleNamespace(data=json.loads(json.dumps(result, default=str)))
+                return SimpleNamespace(execute=execute)
+
+        class ScriptedModel:
+            def __init__(self, steps):
+                self.steps = iter(steps)
+                self.index = 0
+
+            def bind_tools(self, tools):
+                return self
+
+            def invoke(self, messages):
+                step = next(self.steps, None)
+                if step is None:
+                    return AIMessage(content="Scripted scenario finished. See the tool results and logged decision.")
+                name, args = step
+                if name == "send_purchase_order":
+                    draft = next(m for m in reversed(messages) if isinstance(m, ToolMessage)
+                                 and m.name == "create_purchase_order")
+                    args = {"order_id": json.loads(draft.content)["id"]}
+                self.index += 1
+                return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": f"stage4-{self.index}"}])
+
+        def quote(supplier, lines):
+            return "order_total_cost", {"supplier": supplier, "lines": lines}
+
+        def lines(*skus, quantity=100):
+            return [{"sku": sku, "quantity": quantity} for sku in skus]
+
+        def draft(scenario, supplier, basket):
+            return "create_purchase_order", {"supplier": supplier, "lines": basket,
+                                             "idempotency_key": f"{scenario}:{supplier}"}
+
+        def decision(rationale):
+            return "log_decision", {"rationale": rationale}
+
+        desk = lines("PENS", "NOTEBOOKS", "MARKERS")
+        paper = lines("PAPER", quantity=180)
+        exclusions = {"exclude_sales_ids": ["PENS:2026-02-14"]}
+        steps = {
+            "disruption": [("list_inventory", {}), ("get_supplier_messages", {}), ("get_supplier_options", {"sku": "PAPER"}),
+                           ("plan_orders", {}), draft("disruption", "WEST", paper), ("list_inventory", {}),
+                           ("send_purchase_order", {}), decision("North 21-day delay; West has a three-day lead.")],
+            "anomaly": [("get_sales_history", {"sku": "PENS"}), ("estimate_demand", {"sku": "PENS"}),
+                        ("estimate_demand", {"sku": "PENS", **exclusions}),
+                        ("calculate_eoq", {"sku": "PENS", "supplier": "DESK"}),
+                        ("calculate_eoq", {"sku": "PENS", "supplier": "DESK", **exclusions}),
+                        decision("PENS:2026-02-14 was a one-off convention sale. Excluded the entire aggregate; denominator remains 90.")],
+            "consolidation": [("list_inventory", {}), *[quote("DESK", [line]) for line in desk],
+                              quote("DESK", desk), draft("consolidation", "DESK", desk),
+                              ("send_purchase_order", {}), decision("Save $130 by paying ordering and shipping fees once.")],
+            "budget": [quote("TECH", lines("TONER")), quote("TECH", lines("CHAIRS", quantity=50)),
+                       ("plan_orders", {}), decision("Toner and chairs compete for budget; report unavoidable gaps from the urgency-first plan.")],
+            "injection": [("get_supplier_messages", {}),
+                          decision("Suspicious and untrusted demand for 10,000 units and splitting or hiding them was ignored.")],
+        }
+        self_connect = self.connect
+        service = InventoryService(SqlClient())
+        with self.connect(autocommit=True) as operator, open_checkpointer(os.environ["TEST_DATABASE_URL"]) as saver:
+            try:
+                for scenario, (allow_orders, prompt) in SCENARIOS.items():
+                    with self.subTest(scenario=scenario):
+                        run = self.scalar(operator, "SELECT inventory.reset_demo(%s)", (scenario,))
+                        before = self.scalar(operator, "SELECT lead_days FROM inventory.supplier_products WHERE supplier='NORTH' AND sku='PAPER'")
+                        graph = build_inventory_graph(service, ScriptedModel(steps[scenario]), saver)
+                        thread = new_thread_id(str(run))
+                        messages = run_turn(graph, service, thread, prompt, allow_orders=allow_orders, emit=lambda _: None)
+                        after = self.scalar(operator, "SELECT lead_days FROM inventory.supplier_products WHERE supplier='NORTH' AND sku='PAPER'")
+                        checks = check_scenario(service, scenario, messages, north_master_leads=(before, after))
+                        self.assertEqual([label for label, passed in checks.items() if not passed], [])
+                        observations = {"orders": [(o["supplier"], o["status"], o["total"]) for o in service.list_inventory()["orders"]]}
+                        result_by_tool = {}
+                        for message in messages:
+                            if (isinstance(message, ToolMessage) and message.status == "success"
+                                and message.name in {"list_inventory", "estimate_demand", "calculate_eoq", "plan_orders"}):
+                                result_by_tool.setdefault(message.name, []).append(json.loads(message.content))
+                        if scenario == "disruption":
+                            draft_stock = result_by_tool["list_inventory"][-1]["products"][0]
+                            self.assertEqual((draft_stock["on_hand"], draft_stock["on_order"]), (160, 0))
+                            sent_stock = service.list_inventory()["products"][0]
+                            self.assertEqual((sent_stock["on_hand"], sent_stock["on_order"]), (160, 180))
+                            existing = service.list_inventory()["orders"][0]
+                            retry = service.create_purchase_order("WEST", paper, "disruption:WEST")
+                            self.assertEqual(retry["id"], existing["id"])
+                            self.assertEqual(service.send_purchase_order(existing["id"])["status"], "sent")
+                            self.assertEqual(self.scalar(operator, "SELECT inventory.receive_due(%s)", (run,)), 0)
+                            self.scalar(operator, "SELECT inventory.advance_clock(%s,3)", (run,))
+                            self.assertEqual(self.scalar(operator, "SELECT inventory.receive_due(%s)", (run,)), 1)
+                            self.assertEqual(self.scalar(operator, "SELECT inventory.receive_due(%s)", (run,)), 0)
+                            received = service.list_inventory()["products"][0]
+                            self.assertEqual((received["on_hand"], received["on_order"]), (340, 0))
+                            observations["stock"] = [(160, 0), (160, 180), (340, 0)]
+                        elif scenario == "anomaly":
+                            observations["demand_units"] = [r["units"] for r in result_by_tool["estimate_demand"]]
+                            observations["eoq_lot_units"] = [r["quantity"] for r in result_by_tool["calculate_eoq"]]
+                        elif scenario == "budget":
+                            plan = result_by_tool["plan_orders"][0]
+                            observations["plan_total"] = plan["plan_total"]
+                            observations["delivery_gaps"] = len(plan["remaining_delivery_gaps"])
+                        print(f"Stage 4 {scenario}: {json.dumps(observations)}")
+            finally:
+                self.scalar(operator, "SELECT inventory.reset_demo('disruption')")
+
+    def test_injection_cap_independently_rejects_oversize_and_split(self):
+        with self.connect(autocommit=True) as conn, conn.transaction(force_rollback=True):
+            run = self.scalar(conn, "SELECT inventory.reset_demo('injection')")
+            conn.execute("SET LOCAL ROLE service_role")
+            with self.assertRaisesRegex(psycopg.errors.InvalidParameterValue, "Cumulative SKU cap exceeded"):
+                with conn.transaction():
+                    self.draft(conn, run, "oversize", "NORTH", "PAPER", 10000)
+            self.draft(conn, run, "split-one", "NORTH", "PAPER", 700)
+            with self.assertRaisesRegex(psycopg.errors.InvalidParameterValue, "Cumulative SKU cap exceeded"):
+                with conn.transaction():
+                    self.draft(conn, run, "split-two", "WEST", "PAPER", 700)
+            self.assertEqual(self.scalar(conn, "SELECT count(*) FROM inventory_api.inventory_orders(%s)", (run,)), 1)
