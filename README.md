@@ -1,8 +1,21 @@
-# Homework 5 | Inventory agent
+# Homework 6 | Inventory agent
 
-This English submission report covers the database, deterministic tools, Colab
-agent, and scenario evaluation. It records local test evidence separately from
-the outcomes reported from live Colab runs.
+This submission extends the Homework 5 inventory agent with a Gradio interface,
+continuous sales, seeded supplier messages, arrival-aware planning, and order
+cancellation. The scenario report separates scripted results from live Colab
+observations.
+
+## Submission files
+
+- [Standalone Colab notebook](Inventory_Agent_Colab.ipynb)
+- [Scenario report and live Colab observations](scenarios.md#homework-6--live-colab-run-for-tasks-2-3-and-5)
+- [Supabase migration ledger](supabase/migrations/APPLIED.md)
+- Original task prompts
+  [Task 1](prompts/05_gradio_ui.md),
+  [Task 2](prompts/06_continuous_sales.md),
+  [Task 3](prompts/07_random_supplier_messages.md),
+  [Task 4](prompts/08_arrival_aware_planning.md), and
+  [Task 5](prompts/09_cancel_purchase_order.md)
 
 You are the buyer for a fictional office-supply distributor. Review the active SKUs,
 sales history, offers, stock, and supplier message. Explain what you would replenish
@@ -256,7 +269,8 @@ their results.
 
 The Task 3 validation run on disposable PostgreSQL 17.12 passed 23 tests and
 16 subtests, plus the SQL rollback and catalog checks. The supplier review
-used a scripted model. Live OpenAI behavior remains unverified.
+used a scripted model. The [live combined run](scenarios.md#homework-6--live-colab-run-for-tasks-2-3-and-5)
+also observed the generated West delay and the agent's response.
 
 ## Homework 6 Task 4 | Arrival-aware planning
 
@@ -315,8 +329,9 @@ the order. It verifies the budget, stock, Gradio order details, and decision log
 See [scenarios.md](scenarios.md) for the expected timeline and test results.
 
 The full validation run on disposable PostgreSQL 17.12 passed 28 tests and
-18 subtests, plus the SQL rollback and catalog checks. The combined scenario
-used a scripted model.
+18 subtests, plus the SQL rollback and catalog checks. The separate live
+Colab run confirmed the West order and its cancellation after a follow-up.
+Final live budget and stock values were not separately verified.
 
 ## Stage 4 scenario runbook
 

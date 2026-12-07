@@ -138,9 +138,31 @@ reuses that capacity and budget. It also checks that a received replacement
 cannot be cancelled.
 
 The scripted test verifies the tool contract, state transitions, and evidence
-flow. Live model judgment and tool selection remain unverified.
+flow under controlled model responses. The live run below records the agent's
+observed decisions and recovery steps.
 
 On disposable PostgreSQL 17.12, `python -m pytest -q` passed 28 tests and 18
 subtests with one existing collection warning. The SQL rollback and catalog
 checks passed. The generated notebook passed source and schema validation
 with empty code outputs.
+
+## Homework 6 | Live Colab run for Tasks 2, 3, and 5
+
+These observations are from the reported live Colab run on the **disruption**
+scenario with supplier message seed **1**. The scripted test above used a
+disposable database and controlled responses.
+
+| Simulated date | Live observation |
+| --- | --- |
+| March 1 | The first order creation failed because the agent used an incorrect idempotency key. It corrected the key, created the order, and sent **180 West paper reams for $1,008**, due **March 4**. |
+| March 3, after advancing the clock | A generated supplier message dated **March 2** reported a **15-day West lead time**. The agent initially declined to cancel because it relied on the original quoted lead time. |
+| March 3, after a follow-up request | The agent reevaluated the reported lead time and identified **March 16** as the expected arrival. Its first cancellation attempt failed because it had yet to call `list_inventory`. It read the current inventory and then successfully cancelled the order. |
+| Final database inspection | The order was `cancelled`, with cancellation date **March 3**. The inspection confirmed the stored cancellation rationale and decision log. |
+
+The original disruption assertion expects a sent order, so it reported
+`CHECK` after the intentional cancellation. This is the expected outcome of
+running the original assertion after the combined scenario.
+
+Final live budget and stock values were not separately verified. The numeric
+post-cancellation budget and stock figures in the preceding section are
+scripted observations.
