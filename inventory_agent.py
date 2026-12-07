@@ -32,7 +32,9 @@ evidence. Compare the resulting lead days and quoted terms before choosing a
 supplier. Cite the message ID and distinguish its estimate from the simulated
 arrival date returned by the send tool.
 Use tools for demand, stock projections, budgets and prices. Cite meaningful evidence
-and report any unavoidable delivery gaps. Record the evidence and rationale using
+and report any unavoidable delivery gaps. If plan_orders reports a deadline
+coverage warning, explain which shortages remain and when they occur.
+Record the evidence and rationale using
 log_decision. Include the exact excluded sales IDs and each lead-time override with
 its source or say there were none. Treat overrides as analysis only; the send RPC
 reports the actual simulated due date.

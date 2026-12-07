@@ -211,26 +211,37 @@ def _best_lot(offer, annual, holding_rate, cap):
     return result
 
 
-def _projection(as_of, on_hand, demand_units_90, receipts):
-    """Record end-of-day shortages; preserve unmet demand as backlog."""
-    if demand_units_90 == 0:
-        return []
+def _projected_balances(as_of, through, on_hand, demand_units_90, receipts):
+    """Yield end-of-day balances scaled by the 90-day demand window."""
     arriving = defaultdict(int)
     for receipt in receipts:
         arrival = max(as_of, date.fromisoformat(receipt["due_on"]))
         arriving[arrival] += receipt["quantity"]
-    gaps = []
     # Scale by the averaging window so recurring decimals cannot move a stockout by a day.
     balance = Decimal(on_hand) * 90
-    for offset in range(366):
+    for offset in range((through - as_of).days + 1):
         day = as_of + offset * DAY
         balance += arriving[day] * 90 - demand_units_90
+        yield day, balance
+
+
+def _stockout_gaps(balances):
+    """Record end-of-day shortages; preserve unmet demand as backlog."""
+    gaps = []
+    for day, balance in balances:
         if balance < 0:
             if gaps and gaps[-1][1] == day - DAY:
                 gaps[-1] = (gaps[-1][0], day)
             else:
                 gaps.append((day, day))
     return gaps
+
+
+def _projection(as_of, on_hand, demand_units_90, receipts, *, through=None):
+    if demand_units_90 == 0:
+        return []
+    end = through if through is not None else as_of + 365 * DAY
+    return _stockout_gaps(_projected_balances(as_of, end, on_hand, demand_units_90, receipts))
 
 
 def _config_value(name):
@@ -318,6 +329,16 @@ class InventoryService:
 
     def _receipts(self, state):
         return self._rpc("inventory_receipts", p_run_id=state["run_id"])
+
+    @staticmethod
+    def _lead_time_position(today, product, demand_units, receipts, lead_days):
+        arrival = today + lead_days * DAY
+        position = product["on_hand"] + sum(
+            r["quantity"] for r in receipts if date.fromisoformat(r["due_on"]) <= arrival
+        )
+        reorder_point = demand_units * lead_days + product["safety_stock"] * 90
+        early_gaps = _projection(today, product["on_hand"], demand_units, receipts, through=arrival - DAY)
+        return position, reorder_point, position * 90 <= reorder_point or bool(early_gaps)
 
     def list_inventory(self):
         state = self._state()
@@ -417,11 +438,12 @@ class InventoryService:
         state = self._state()
         product = self._product(state, sku)
         _, _, units, *_ = self._demand(state, sku, exclude_sales_ids)
-        scaled_point = units * args.lead_days + product["safety_stock"] * 90
+        today = date.fromisoformat(state["date"])
+        receipts = [r for r in self._receipts(state) if r["sku"] == sku]
+        position, scaled_point, below = self._lead_time_position(today, product, units, receipts, args.lead_days)
         point = Decimal(scaled_point) / 90
-        position = product["on_hand"] + product["on_order"]
         return {"reorder_point": str(point), "inventory_position": position,
-                "at_or_below_reorder_point": position * 90 <= scaled_point}
+                "at_or_below_reorder_point": below}
 
     @_deterministic
     def predict_stockout(self, sku, exclude_sales_ids=None):
@@ -498,13 +520,17 @@ class InventoryService:
             exclusions[sku].append(sales_id)
         demand = {sku: self._demand(state, sku, exclusions[sku])[1:3] for sku in products}
 
-        def gaps_for(sku, arrival_date=None, quantity=0):
+        def balances_for(sku, through, arrival_date=None, quantity=0):
             receipts = list(scheduled[sku])
             if arrival_date is not None:
                 receipts.append({"due_on": arrival_date.isoformat(), "quantity": quantity})
-            return _projection(today, products[sku]["on_hand"], demand[sku][1], receipts)
+            return _projected_balances(today, through, products[sku]["on_hand"], demand[sku][1], receipts)
 
-        baseline = {sku: gaps_for(sku) for sku in products}
+        traces = {sku: dict(balances_for(sku, max(deadline, today + 365 * DAY))) for sku in products}
+        baseline = {sku: _stockout_gaps(trace.items()) for sku, trace in traces.items()}
+
+        def gaps_for(sku, arrival_date, quantity):
+            return _stockout_gaps(balances_for(sku, deadline, arrival_date, quantity))
 
         def gap_days(gaps):
             return sum((min(end, deadline) - start).days + 1 for start, end in gaps if start <= deadline)
@@ -519,7 +545,6 @@ class InventoryService:
             product = products[sku]
             if not demand_units:
                 continue
-            stock_position = product["on_hand"] + product["on_order"]
             choices = []
             for offer in by_sku[sku]:
                 supplier = offer["supplier"]
@@ -527,19 +552,22 @@ class InventoryService:
                 arrival_date = arrival(supplier, {**existing, sku: 1})
                 if arrival_date > deadline:
                     continue
-                if (not gap_days(baseline[sku])
-                    and stock_position * 90 > demand_units * lead(supplier, sku) + product["safety_stock"] * 90):
-                    continue
+                if not gap_days(baseline[sku]):
+                    _, _, below = self._lead_time_position(
+                        today, product, demand_units, scheduled[sku], lead(supplier, sku)
+                    )
+                    if not below:
+                        continue
                 if existing:
                     old_arrival = arrival(supplier, existing)
                     if any(gap_days(gaps_for(prior, arrival_date, qty)) > gap_days(gaps_for(prior, old_arrival, qty))
                            for prior, qty in existing.items()):
                         continue
-                # Ignore arrivals after the deadline when calculating the coverage target.
-                arriving_units = sum(r["quantity"] for r in scheduled[sku] if date.fromisoformat(r["due_on"]) <= deadline)
-                coverage = (Decimal(demand_units) * max(0, (deadline - today).days + 1) / 90
-                            + product["safety_stock"])
-                need = max(0, coverage - product["on_hand"] - arriving_units)
+                # Size against the worst deficit the proposed delivery can affect,
+                # and preserve the end-of-deadline safety stock target.
+                trace = traces[sku]
+                lowest_balance = min(balance for day, balance in trace.items() if arrival_date <= day <= deadline)
+                need = max(0, -lowest_balance, product["safety_stock"] * 90 - trace[deadline]) / Decimal(90)
                 pack = offer["pack"]
                 lowest = _multiple(offer["moq"], pack, ROUND_CEILING)
                 lot = _best_lot(offer, annual, args.holding_rate, caps[sku])
@@ -589,6 +617,14 @@ class InventoryService:
                            **quoted[supplier], "lead_time_basis": evidence})
         gaps = [{"sku": sku, "from": start.isoformat(), "through": min(end, deadline).isoformat()}
                 for sku in ordered_skus for start, end in projected.get(sku, baseline[sku]) if start <= deadline]
+        unavoidable = []
+        for sku in ordered_skus:
+            earliest = min((today + lead(o["supplier"], sku) * DAY for o in by_sku[sku]),
+                           default=deadline + DAY)
+            cutoff = min(deadline, earliest - DAY)
+            unavoidable.extend({"sku": sku, "from": start.isoformat(), "through": min(end, cutoff).isoformat()}
+                               for start, end in baseline[sku] if start <= cutoff)
+        short_skus = {gap["sku"] for gap in gaps}
         return {
             "run_id": state["run_id"], "deadline": state["deadline"],
             "available_budget": _money(available), "plan_total": _money(spent),
@@ -597,8 +633,13 @@ class InventoryService:
                                baseline[sku][0][0].isoformat() if baseline[sku] else None}
                               for sku in ordered_skus],
             "remaining_delivery_gaps": gaps, "unplanned_risks": omitted,
+            "unavoidable_pre_delivery_gaps": unavoidable,
+            "deadline_coverage_warnings": [
+                {"sku": sku, "warning": "The proposed plan covers less than the deadline needs."}
+                for sku in ordered_skus if sku in short_skus
+            ],
             "method": "Urgency-first heuristic: rank by stockout, compare arrivals and costs, group by supplier, "
-                      "and reduce by packs. Lead overrides are analysis assumptions. This is not a global optimum.",
+                      "and reduce by packs. Lead overrides are analysis assumptions. Global optimality is unverified.",
         }
 
 

@@ -72,3 +72,46 @@ On a fresh disposable PostgreSQL 17.12 database, `python -m pytest -q` passed
 rollback and catalog checks also passed. The scripted responses exercise the
 tool contract and analysis-only write guard. Live model judgment and
 instruction-following remain unverified.
+
+## Homework 6 Task 4 | Arrival-aware planning
+
+| Acceptance case | Expected result |
+| --- | --- |
+| Paper starts with 80 on hand and 200 arriving March 12 | First shortage March 5. At a three-day lead and 40 units of safety stock, the reorder point is 100 and the lead-time inventory position is 80. |
+| Paper starts with 160 on hand, 200 arriving March 12, and $300 remaining | The acceptance quote allows 50 reams for $280. March 11 remains short, so the planner warns that the proposed plan covers less than the deadline needs. |
+| Same case with the 200 reams due March 16 | The same warning appears. The shortage lasts March 11–15. |
+| Same March 12 receipt with sufficient budget | The planner proposes a 60-ream bridge to cover demand through March 11. |
+| No outstanding orders and North reports a 21-day lead | The separate assignment quote and demand fixture produce 520 West reams for $2,937, arriving March 4. |
+
+### Homework 5 baseline replay with the original seed
+
+Both planners read the same reset disruption state on disposable PostgreSQL:
+March 1, 160 reams on hand, 40 units of safety stock, zero outstanding orders,
+and a March 15 deadline. The original Homework 5 planner from `main` and the
+Task 4 planner each proposed **190 West reams for $1,064**, arriving March 4,
+with no remaining delivery gaps. This held both with the seeded 21-day North
+lead and with the same delay passed as an explicit override. Both planners
+also gave a three-day reorder point of 100.1 against an inventory position of
+160 and projected March 8 as the first shortage without a new order.
+
+The seed has 1,803 sales in the 90-day history, or about 20.033 reams per day,
+and quotes West at $5.60 per ream with a $0 order fee. At those terms, 520
+reams would cost $2,912. The separate assignment fixture retains the March 15
+deadline, starting inventory, and safety stock, and uses 42.5 reams per day
+to produce a 517.5-ream coverage target rounded to 520. Its $25 West order
+fee brings that quote to $2,937. The separate fixture checks the requested
+quantity and total while preserving the original seed and its 190-ream
+recommendation. The $300 cases also use a 10-unit MOQ to exercise an affordable
+partial order.
+
+Reorder and planning use the existing stockout balance calculation. Receipts
+enter at the start of their due date. The planner measures peak deficits
+between a candidate arrival and the deadline and reports earlier shortage days
+separately. It retains the previous EOQ, budget, pack, MOQ, quantity cap, and
+supplier pricing rules. Global optimality is outside the heuristic's guarantees.
+
+All four assignment cases passed with the fixtures above. On a fresh disposable
+PostgreSQL 17.12 database, `python -m pytest -q` passed 26 tests and 18 subtests,
+with one existing pytest collection warning. The SQL rollback and catalog
+checks passed. The regenerated notebook matched its sources and passed schema
+validation with empty code outputs.

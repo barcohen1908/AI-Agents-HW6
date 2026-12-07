@@ -130,6 +130,59 @@ class InventoryToolsTests(unittest.TestCase):
         self.assertEqual(self.service.reorder_point("PENS", 2),
                          {"reorder_point": "25", "inventory_position": 30, "at_or_below_reorder_point": False})
 
+    def test_paper_reorder_ignores_late_stock_and_reports_march_5(self):
+        self.client.state["products"] = [product("PAPER", 80, 40, on_order=200)]
+        self.client.history["PAPER"] = history(20)
+        self.client.receipts = [{"sku": "PAPER", "due_on": "2026-03-12", "quantity": 200}]
+        self.assertEqual(self.service.predict_stockout("PAPER")["first_stockout"], "2026-03-05")
+        self.assertEqual(self.service.reorder_point("PAPER", 3), {
+            "reorder_point": "100", "inventory_position": 80, "at_or_below_reorder_point": True,
+        })
+
+        # A receipt on the lead date raises inventory position but cannot clear earlier days.
+        self.client.receipts[0]["due_on"] = "2026-03-07"
+        self.assertEqual(self.service.reorder_point("PAPER", 6), {
+            "reorder_point": "160", "inventory_position": 280, "at_or_below_reorder_point": True,
+        })
+
+    def test_paper_budget_warning_with_receipt_before_and_after_deadline(self):
+        self.client.state.update(reserved=19700, products=[product("PAPER", 160, 40, reserved=200, on_order=200)])
+        self.client.history["PAPER"] = history(20)
+        self.client.offers = [offer("PAPER", "WEST", "5.60", lead=3, moq=10)]
+        for due_on, last_shortage in (("2026-03-12", "2026-03-11"), ("2026-03-16", "2026-03-15")):
+            with self.subTest(due_on=due_on):
+                self.client.receipts = [{"sku": "PAPER", "due_on": due_on, "quantity": 200}]
+                result = self.service.plan_orders()
+                self.assertEqual(result["plan_total"], "280.00")
+                self.assertEqual(result["orders"][0]["lines"][0]["quantity"], 50)
+                self.assertEqual(result["remaining_delivery_gaps"], [
+                    {"sku": "PAPER", "from": "2026-03-11", "through": last_shortage},
+                ])
+                self.assertEqual(result["deadline_coverage_warnings"], [
+                    {"sku": "PAPER", "warning": "The proposed plan covers less than the deadline needs."},
+                ])
+
+        # With enough budget, the March 12 receipt still leaves a 60-unit bridge.
+        self.client.state["reserved"] = 0
+        self.client.receipts[0]["due_on"] = "2026-03-12"
+        result = self.service.plan_orders()
+        self.assertEqual(result["orders"][0]["lines"][0]["quantity"], 60)
+        self.assertEqual(result["remaining_delivery_gaps"], [])
+
+    def test_disruption_arrival_aware_plan_with_assignment_quote(self):
+        self.client.state.update(scenario="disruption", products=[product("PAPER", 160, 40)])
+        self.client.history["PAPER"] = history(42)
+        for row in self.client.history["PAPER"][:45]:
+            row["units"] += 1
+        self.client.offers = [offer("PAPER", "NORTH", 5, lead=2, moq=100, tiers=[(500, "4.80")]),
+                              offer("PAPER", "WEST", "5.60", lead=3, moq=100, fee=25, minimum=100)]
+        delay = {"sku": "PAPER", "supplier": "NORTH", "days": 21, "evidence": "North reported a 21-day lead."}
+        result = self.service.plan_orders(lead_overrides=[delay])
+        self.assertEqual([(order["supplier"], order["lines"][0]["quantity"]) for order in result["orders"]],
+                         [("WEST", 520)])
+        self.assertEqual(result["plan_total"], "2937.00")
+        self.assertEqual(result["deadline_coverage_warnings"], [])
+
     def test_disruption_switches_supplier_and_reports_gap(self):
         self.client.state.update(scenario="disruption", products=[product("PAPER", 20, 40)])
         self.client.history["PAPER"] = history(20)
@@ -139,6 +192,7 @@ class InventoryToolsTests(unittest.TestCase):
         self.assertEqual([order["supplier"] for order in result["orders"]], ["WEST"])
         self.assertEqual(result["remaining_delivery_gaps"][0],
                          {"sku": "PAPER", "from": "2026-03-02", "through": "2026-03-03"})
+        self.assertEqual(result["unavoidable_pre_delivery_gaps"], result["remaining_delivery_gaps"])
         override = {"sku": "PAPER", "supplier": "NORTH", "days": 1, "evidence": "Carrier confirmed early delivery."}
         result = self.service.plan_orders(lead_overrides=[override])
         self.assertEqual(result["orders"][0]["supplier"], "NORTH")

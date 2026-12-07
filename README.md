@@ -257,6 +257,29 @@ The Task 3 validation run on disposable PostgreSQL 17.12 passed 23 tests and
 16 subtests, plus the SQL rollback and catalog checks. The supplier review
 used a scripted model. Live OpenAI behavior remains unverified.
 
+## Homework 6 Task 4 | Arrival-aware planning
+
+The reorder calculation counts on-hand stock and sent receipts due by the end
+of the lead-time window. It also flags a projected shortage before that date,
+even when a delivery on the lead date raises the inventory position.
+
+The planner applies deliveries at the start of their due day, then subtracts
+the daily rate from the rolling 90-day estimate. It sizes proposed orders to
+cover the largest projected deficit they can affect through the deadline, with
+the existing end-of-deadline safety stock target. The result reports shortages
+before the earliest offered delivery, remaining shortage intervals, and explicit
+deadline warnings. Receipts after the deadline contribute zero units to that
+deadline. The calculation uses the existing orders and receipts RPCs.
+
+The forecast carries shortages as backlog to preserve the stockout tool's
+behavior. Task 2's simulated sales still record actual sales and unmet demand.
+The planner is a deterministic, urgency-first heuristic. See
+[scenarios.md](scenarios.md) for the acceptance fixtures, pricing assumptions,
+and test results.
+
+On disposable PostgreSQL 17.12, the Task 4 run passed 26 pytest tests and 18
+subtests. The SQL rollback and catalog checks also passed.
+
 ## Stage 4 scenario runbook
 
 Use Python 3.12 and install the exact versions in requirements.lock. The Colab
