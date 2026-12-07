@@ -115,3 +115,32 @@ PostgreSQL 17.12 database, `python -m pytest -q` passed 26 tests and 18 subtests
 with one existing pytest collection warning. The SQL rollback and catalog
 checks passed. The regenerated notebook matched its sources and passed schema
 validation with empty code outputs.
+
+## Homework 6 Task 5 | Scripted sales, delay, and cancellation
+
+The combined test uses a fresh disruption run with message seed `1` and two
+agent turns on one checkpoint thread. The test invokes the existing graph
+and real database RPCs with a scripted model.
+
+| Step | Observed result |
+| --- | --- |
+| March 1: send 180 paper reams from West | Sent for March 4, 160 on hand, 180 incoming, $18,992 remaining. |
+| Advance to March 3 | March 1 and 2 sell 20 and 22 reams. The March 2 event `generated:2026-03-02` reports a 15-day West paper lead, projecting March 16 from the March 1 send. |
+| Review and cancel on March 3 | The reported arrival exceeds the March 15 deadline. The order remains listed as `cancelled` with March 3 and its rationale. Stock stays at 118, incoming falls to zero, and budget returns to $20,000. |
+| Replan and advance to March 4 | The projected stockout moves from March 17 to March 8. March 3 sales leave 98 reams on hand. The cancelled March 4 delivery contributes zero. |
+
+The decision log ties the cancelled order UUID to the generated message ID
+and records the rationale, “West reports 15 days from the March 1 send,
+projecting March 16 after the March 15 deadline.” Repeating the RPC preserves the original
+rationale and keeps one audit entry. A separate integration test cancels a
+1,200-unit order that exhausts both the paper cap and the test budget, then
+reuses that capacity and budget. It also checks that a received replacement
+cannot be cancelled.
+
+The scripted test verifies the tool contract, state transitions, and evidence
+flow. Live model judgment and tool selection remain unverified.
+
+On disposable PostgreSQL 17.12, `python -m pytest -q` passed 28 tests and 18
+subtests with one existing collection warning. The SQL rollback and catalog
+checks passed. The generated notebook passed source and schema validation
+with empty code outputs.

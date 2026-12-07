@@ -41,6 +41,7 @@ the Homework 4 tables in `public` stay outside the Data API.
 | `inventory_orders(p_run_id)` | Read existing order status, lines and stable keys for the current run. Included in the Python inventory tool. |
 | `inventory_draft(p_run_id, p_key, p_supplier, p_lines)` | Reserve budget and SKU quantities. Each line has a `sku` and whole-number `quantity`. SQL sets landed cost. |
 | `inventory_send(p_run_id, p_order_id)` | Mark the order sent in the simulation. All lines arrive together using the longest lead time. |
+| `inventory_cancel(p_run_id, p_order_id, p_message_id, p_rationale)` | Cancel a sent order with matching supplier delay evidence and record the rationale. |
 | `inventory_record_decision(p_run_id, p_rationale)` | Record the buyer's rationale for the current run. |
 
 A draft, sent order, or receipt continues to count against the run budget and
@@ -98,7 +99,7 @@ proposal = service.plan_orders()
 tools = build_tools(service)
 ```
 
-The tool list contains 13 typed operations. Drafts, simulated sends and decision
+The tool list contains 14 typed operations. Drafts, simulated sends, cancellations and decision
 logs call the database's named RPCs. Quotes and plans are read-only. They may
 become stale between calls, so the database rechecks the current budget, caps,
 supplier eligibility and terms when it creates a draft. Reuse the same idempotency
@@ -279,6 +280,43 @@ and test results.
 
 On disposable PostgreSQL 17.12, the Task 4 run passed 26 pytest tests and 18
 subtests. The SQL rollback and catalog checks also passed.
+
+## Homework 6 Task 5 | Cancel a sent purchase order
+
+Migration 12 adds the `cancel_purchase_order` tool and its dedicated SQL RPC.
+Ask the agent to review a sent order against the latest supplier delay and
+authorize changes if cancellation is appropriate. In Gradio, check **Allow
+simulated order writes for this message** for that request. The tool takes the
+order UUID, the matching delay message ID, and a rationale. It validates the
+active run, sent status, supplier and affected SKU, then records the cancellation
+and rationale atomically. Drafts and received orders are rejected. A retry
+returns the original cancellation without releasing funds or logging again.
+
+Cancelled orders remain in Gradio with their original dates, lines, quoted
+total, cancellation date and rationale. Their orders stop counting toward
+pending deliveries, committed budget, and cumulative quantity caps. Received
+orders remain spent. For a replacement from the same supplier, the model uses
+`scenario:supplier:replacement:N`, where `N` is the number of cancelled
+orders for that supplier in the run. The scenario reset clears the current
+run's order history under the existing demo reset rules.
+
+### Reproduce the combined scenario
+
+Use a fresh disposable PostgreSQL database with the test roles described
+above, and set `TEST_DATABASE_URL` to that database. Run
+
+```sh
+python -m pytest -q tests/test_postgres_integration.py -k combined_scripted_sales_delay_and_cancellation
+```
+
+The scripted graph uses disruption seed `1`, sends a West order, advances two
+days, reads the generated delay, evaluates the supplier options, and cancels
+the order. It verifies the budget, stock, Gradio order details, and decision log.
+See [scenarios.md](scenarios.md) for the expected timeline and test results.
+
+The full validation run on disposable PostgreSQL 17.12 passed 28 tests and
+18 subtests, plus the SQL rollback and catalog checks. The combined scenario
+used a scripted model.
 
 ## Stage 4 scenario runbook
 

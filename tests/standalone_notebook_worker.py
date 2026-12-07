@@ -68,7 +68,7 @@ class ScriptedModel:
         self.inputs = []
 
     def bind_tools(self, tools):
-        assert len(tools) == 13
+        assert len(tools) == 14
         assert {"reset_scenario", "advance_clock", "receive_due"}.isdisjoint(t.name for t in tools)
         return self
 
@@ -102,7 +102,7 @@ assert any(isinstance(m, ToolMessage) and "analysis-only" in m.content for m in 
 messages = application.run_turn(graph, service, thread, "Please replenish", allow_orders=True, emit=transcript.append)
 assert [name for name, args in backend.writes] == ["inventory_draft", "inventory_send", "inventory_record_decision"]
 assert [m.content for m in messages if isinstance(m, HumanMessage)] == ["Analyze only", "Please replenish"]
-assert any(isinstance(m, ToolMessage) and "before placing" in m.content for m in messages)
+assert any(isinstance(m, ToolMessage) and "before changing an order" in m.content for m in messages)
 assert any(isinstance(m, ToolMessage) and "exact scenario:supplier" in m.content for m in messages)
 assert any("Tool call valid-draft" in line for line in transcript)
 assert any("Tool result valid-draft" in line for line in transcript)

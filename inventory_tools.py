@@ -84,6 +84,11 @@ class SendInput(Inputs):
     order_id: UUID
 
 
+class CancelInput(SendInput):
+    message_id: Code
+    rationale: Annotated[str, Field(min_length=1, max_length=3500)]
+
+
 class DecisionInput(Inputs):
     rationale: Annotated[str, Field(min_length=1, max_length=4000)]
 
@@ -297,6 +302,8 @@ class InventoryService:
                 "SKU is unavailable for this supplier or scenario", "Quantity violates pack or MOQ",
                 "Cumulative SKU cap exceeded", "Supplier merchandise minimum not met", "Shared budget exceeded",
                 "Unknown order for this run",
+                "Only sent orders can be cancelled", "A delay message ID and cancellation rationale are required",
+                "Delay evidence must match the order and report a supplier delay",
             }:
                 raise ValueError(message) from None
             raise RuntimeError(f"Inventory RPC failed: {name}. Check connection and permissions.") from None
@@ -473,6 +480,13 @@ class InventoryService:
     def send_purchase_order(self, order_id):
         order = SendInput(order_id=order_id)
         return self._order_response(self._rpc("inventory_send", p_run_id=self._state()["run_id"], p_order_id=str(order.order_id)))
+
+    def cancel_purchase_order(self, order_id, message_id, rationale):
+        args = CancelInput(order_id=order_id, message_id=message_id, rationale=rationale)
+        return self._order_response(self._rpc(
+            "inventory_cancel", p_run_id=self._state()["run_id"], p_order_id=str(args.order_id),
+            p_message_id=args.message_id, p_rationale=args.rationale,
+        ))
 
     @staticmethod
     def _order_response(order):
@@ -662,6 +676,8 @@ def build_tools(service: InventoryService) -> list[StructuredTool]:
         (service.plan_orders, PlanInput, "Propose deadline-aware baskets under trusted caps and budget. Returns remaining gaps."),
         (service.create_purchase_order, DraftInput, "Reserve a simulated order through the database. Reuse the same key on retry."),
         (service.send_purchase_order, SendInput, "Idempotently mark a draft sent in the simulation."),
+        (service.cancel_purchase_order, CancelInput,
+         "Cancel a sent order using its UUID, matching supplier delay message ID, and rationale. Records the rationale."),
         (service.log_decision, DecisionInput, "Record a concise inventory decision without secrets."),
     ]
     return [StructuredTool.from_function(method, description=description, args_schema=schema)

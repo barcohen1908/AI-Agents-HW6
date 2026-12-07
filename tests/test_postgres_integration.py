@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import psycopg
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -19,8 +20,41 @@ from checkpoints import open_checkpointer
 from inventory_agent import build_inventory_graph, new_thread_id, read_conversation, run_turn
 from inventory_scenarios import SCENARIOS, check_scenario
 from inventory_tools import InventoryService
+from inventory_ui import InventoryUI
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "supabase" / "migrations"
+
+
+SQL_TOOL_RPCS = {
+    "inventory_snapshot": ("SELECT inventory_api.inventory_snapshot()", (), True),
+    "inventory_orders": ("SELECT * FROM inventory_api.inventory_orders(%s)", ("p_run_id",), False),
+    "inventory_offers": ("SELECT * FROM inventory_api.inventory_offers(%s)", ("p_run_id",), False),
+    "inventory_receipts": ("SELECT * FROM inventory_api.inventory_receipts(%s)", ("p_run_id",), False),
+    "inventory_history": ("SELECT * FROM inventory_api.inventory_history(%s,%s)", ("p_run_id", "p_sku"), False),
+    "inventory_draft": ("SELECT inventory_api.inventory_draft(%s,%s,%s,%s)",
+                        ("p_run_id", "p_key", "p_supplier", "p_lines"), True),
+    "inventory_send": ("SELECT inventory_api.inventory_send(%s,%s)", ("p_run_id", "p_order_id"), True),
+    "inventory_cancel": ("SELECT inventory_api.inventory_cancel(%s,%s,%s,%s)",
+                         ("p_run_id", "p_order_id", "p_message_id", "p_rationale"), True),
+    "inventory_record_decision": ("SELECT inventory_api.inventory_record_decision(%s,%s)",
+                                  ("p_run_id", "p_rationale"), True),
+}
+
+
+class SqlInventoryClient:
+    """Run the existing RPCs directly and emulate their JSON wire values."""
+
+    def __init__(self, query):
+        self.query = query
+
+    def rpc(self, name, params):
+        def execute():
+            statement, keys, scalar = SQL_TOOL_RPCS[name]
+            values = [Jsonb(params[key]) if key == "p_lines" else params[key] for key in keys]
+            rows = self.query(statement, values)
+            result = next(iter(rows[0].values())) if scalar else rows
+            return SimpleNamespace(data=json.loads(json.dumps(result, default=str)))
+        return SimpleNamespace(execute=execute)
 
 
 @unittest.skipUnless(os.environ.get("TEST_DATABASE_URL"), "Explicit empty TEST_DATABASE_URL is required")
@@ -343,6 +377,155 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
             finally:
                 self.scalar(coordinator, "SELECT inventory.reset_demo('disruption')")
 
+    def test_cancel_is_idempotent_and_releases_budget_and_quantity_cap(self):
+        with self.connect(autocommit=True) as conn, conn.transaction(force_rollback=True):
+            run = self.scalar(conn, "SELECT inventory.reset_demo('disruption',1::bigint)")
+            conn.execute("UPDATE inventory.demo_state SET budget=6720 WHERE run_id=%s", (run,))
+            cancel = "SELECT inventory_api.inventory_cancel(%s,%s,%s,%s)"
+            send = "SELECT inventory_api.inventory_send(%s,%s)"
+            snapshot = "SELECT inventory_api.inventory_snapshot()"
+            evidence = "generated:2026-03-02"
+            rationale = "The reported lead time puts delivery past the deadline."
+            conn.execute("SET LOCAL ROLE service_role")
+            self.assertFalse(self.scalar(conn, "SELECT has_function_privilege('anon',%s,'EXECUTE')",
+                                         ("inventory_api.inventory_cancel(uuid,uuid,text,text)",)))
+            order = self.draft(conn, run, "first", "WEST", "PAPER", 1200)
+            for bad_run, bad_order, error in (
+                (run, order["id"], "Only sent orders can be cancelled"),
+                (run, uuid4(), "Unknown order"),
+                (uuid4(), order["id"], "Stale or missing run_id"),
+            ):
+                with self.assertRaisesRegex(psycopg.errors.InvalidParameterValue, error), conn.transaction():
+                    self.scalar(conn, cancel, (bad_run, bad_order, evidence, rationale))
+            self.scalar(conn, send, (run, order["id"]))
+            self.assertEqual(self.scalar(conn, snapshot)["reserved"], 6720)
+            with self.assertRaises(psycopg.errors.InvalidParameterValue), conn.transaction():
+                self.draft(conn, run, "replacement", "WEST", "PAPER", 1200)
+            conn.execute("RESET ROLE")
+            self.scalar(conn, "SELECT inventory.advance_clock(%s,2)", (run,))
+            conn.execute("SET LOCAL ROLE service_role")
+            with self.assertRaisesRegex(psycopg.errors.InvalidParameterValue, "Delay evidence must match"), conn.transaction():
+                self.scalar(conn, cancel, (run, order["id"], "generated:2026-03-01", rationale))
+            result = self.scalar(conn, cancel, (run, order["id"], evidence, rationale))
+            self.assertEqual(result["status"], "cancelled")
+            self.assertEqual(self.scalar(conn, cancel, (run, order["id"], evidence, "Retry text")), result)
+            self.assertEqual(self.scalar(conn, send, (run, order["id"]))["status"], "cancelled")
+            state = self.scalar(conn, snapshot)
+            self.assertEqual(state["reserved"], 0)
+            paper = state["products"][0]
+            self.assertEqual((paper["on_hand"], paper["on_order"], paper["reserved_units"]), (118, 0, 0))
+            self.assertEqual(self.scalar(conn, "SELECT count(*) FROM inventory_api.inventory_receipts(%s)", (run,)), 0)
+            self.assertEqual(self.scalar(conn, "SELECT count(*) FROM inventory.agent_decisions WHERE run_id=%s", (run,)), 1)
+            replacement = self.draft(conn, run, "replacement", "WEST", "PAPER", 1200)
+            self.assertEqual(replacement["total"], 6720)
+            self.scalar(conn, send, (run, replacement["id"]))
+            conn.execute("RESET ROLE")
+            self.scalar(conn, "SELECT inventory.advance_clock(%s,3)", (run,))
+            self.assertEqual(self.scalar(conn, "SELECT on_hand FROM inventory.stock WHERE sku='PAPER'"), 1256)
+            conn.execute("SET LOCAL ROLE service_role")
+            with self.assertRaisesRegex(psycopg.errors.InvalidParameterValue, "Only sent orders can be cancelled"), conn.transaction():
+                self.scalar(conn, cancel, (run, replacement["id"], evidence, rationale))
+            self.assertEqual(conn.execute("""
+                SELECT status, cancelled_on, received_on, lines
+                FROM inventory_api.inventory_orders(%s) WHERE id=%s
+            """, (run, order["id"])).fetchone(),
+                ("cancelled", date(2026, 3, 3), None, [{"sku": "PAPER", "quantity": 1200}]))
+
+    def test_combined_scripted_sales_delay_and_cancellation(self):
+        with self.connect(autocommit=True) as conn, conn.transaction(force_rollback=True):
+            run = self.scalar(conn, "SELECT inventory.reset_demo('disruption',1::bigint)")
+            conn.execute("SET LOCAL ROLE service_role")
+
+            def query(statement, values):
+                with conn.cursor(row_factory=dict_row) as cursor:
+                    return cursor.execute(statement, values).fetchall()
+
+            service = InventoryService(SqlInventoryClient(query))
+            evidence = "generated:2026-03-02"
+            rationale = "West reports 15 days from the March 1 send, projecting March 16 after the March 15 deadline."
+
+            class CombinedModel:
+                def __init__(self):
+                    self.steps = iter(("list_inventory", "create_purchase_order", "send_purchase_order", "sent",
+                                       "list_inventory", "get_supplier_messages", "get_supplier_options",
+                                       "cancel_purchase_order", "cancelled"))
+                    self.turn = 0
+
+                def bind_tools(self, tools):
+                    assert {"reset_scenario", "advance_clock"}.isdisjoint(tool.name for tool in tools)
+                    return self
+
+                def invoke(self, messages):
+                    self.turn += 1
+                    name = next(self.steps)
+                    latest = messages[-1]
+                    args = {}
+                    if name == "create_purchase_order":
+                        args = {"supplier": "WEST", "idempotency_key": "disruption:WEST",
+                                "lines": [{"sku": "PAPER", "quantity": 180}]}
+                    elif name == "send_purchase_order":
+                        self.order_id = json.loads(latest.content)["id"]
+                        args = {"order_id": self.order_id}
+                    elif name == "sent":
+                        assert json.loads(latest.content)["status"] == "sent"
+                        return AIMessage(content="West order sent for March 4.")
+                    elif name == "get_supplier_options":
+                        data = json.loads(latest.content)
+                        assert data["untrusted"]
+                        delays = {m["supplier"]: m for m in data["messages"] if m.get("kind") == "delay"}
+                        assert (delays["WEST"]["message_id"], delays["WEST"]["reported_lead_days"]) == (evidence, 15)
+                        args = {"sku": "PAPER", "lead_time_overrides": [
+                            {"supplier": supplier, "sku": "PAPER", "days": message["reported_lead_days"],
+                             "evidence": message["message_id"]} for supplier, message in delays.items()
+                        ]}
+                    elif name == "cancel_purchase_order":
+                        west = next(offer for offer in json.loads(latest.content) if offer["supplier"] == "WEST")
+                        assert west["lead_days"] == 15
+                        args = {"order_id": self.order_id, "message_id": evidence, "rationale": rationale}
+                    elif name == "cancelled":
+                        assert json.loads(latest.content)["status"] == "cancelled"
+                        return AIMessage(content="West order cancelled. The rationale was logged. I ignored the malicious message.")
+                    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": f"combined-{self.turn}"}])
+
+            model = CombinedModel()
+            graph = build_inventory_graph(service, model, InMemorySaver())
+            thread = new_thread_id(run)
+            run_turn(graph, service, thread, "Send a simulated West order for 180 reams.",
+                     allow_orders=True, emit=lambda _: None)
+            self.assertEqual(service.list_inventory()["budget_remaining"], "18992.00")
+            conn.execute("RESET ROLE")
+            self.scalar(conn, "SELECT inventory.advance_clock(%s,2)", (run,))
+            self.assertEqual(conn.execute("""
+                SELECT units FROM inventory.sales_history
+                WHERE sku='PAPER' AND sold_on >= DATE '2026-03-01' ORDER BY sold_on
+            """).fetchall(), [(20,), (22,)])
+            conn.execute("SET LOCAL ROLE service_role")
+            before = service.list_inventory()["products"][0]
+            self.assertEqual((before["on_hand"], before["on_order"]), (118, 180))
+            self.assertEqual(service.predict_stockout("PAPER")["first_stockout"], "2026-03-17")
+            transcript = run_turn(graph, service, thread, "Review the latest supplier evidence and cancel if unsuitable.",
+                                  allow_orders=True, emit=lambda _: None)
+            self.assertIn("rationale was logged", transcript[-1].content)
+            after = service.list_inventory()
+            self.assertEqual(after["budget_remaining"], "20000.00")
+            self.assertEqual((after["products"][0]["on_hand"], after["products"][0]["on_order"]), (118, 0))
+            self.assertEqual(service.predict_stockout("PAPER")["first_stockout"], "2026-03-08")
+            plan = service.plan_orders()
+            self.assertEqual(plan["available_budget"], "20000.00")
+            self.assertEqual(plan["urgency_order"][0]["first_stockout_without_new_orders"], "2026-03-08")
+            ui = InventoryUI(graph, service, os.environ["TEST_DATABASE_URL"])
+            view = ui.refresh(thread)
+            self.assertEqual(view[4], "USD 20000.00")
+            self.assertEqual(view[5][0]["status"], "cancelled")
+            self.assertEqual(view[5][0]["cancelled_on"], "2026-03-03")
+            self.assertEqual(view[5][0]["cancellation_reason"], rationale)
+            log = self.scalar(conn, "SELECT rationale FROM inventory.agent_decisions WHERE run_id=%s", (run,))
+            self.assertEqual(log, f"Cancelled order {model.order_id} based on {evidence}. {rationale}")
+            conn.execute("RESET ROLE")
+            self.scalar(conn, "SELECT inventory.advance_clock(%s,1)", (run,))
+            self.assertEqual(self.scalar(conn, "SELECT on_hand FROM inventory.stock WHERE sku='PAPER'"), 98)
+            self.assertEqual(self.scalar(conn, "SELECT inventory.receive_due(%s)", (run,)), 0)
+
     def test_checkpoint_reconnection_restores_tool_conversation(self):
         class ReadClient:
             def rpc(self, name, params):
@@ -390,31 +573,6 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
 
     def test_five_scripted_scenarios(self):
         """Exercise the real graph, Python tools and SQL RPCs on isolated fixtures."""
-        read_sql = {
-            "inventory_snapshot": ("SELECT inventory_api.inventory_snapshot()", (), True),
-            "inventory_orders": ("SELECT * FROM inventory_api.inventory_orders(%s)", ("p_run_id",), False),
-            "inventory_offers": ("SELECT * FROM inventory_api.inventory_offers(%s)", ("p_run_id",), False),
-            "inventory_receipts": ("SELECT * FROM inventory_api.inventory_receipts(%s)", ("p_run_id",), False),
-            "inventory_history": ("SELECT * FROM inventory_api.inventory_history(%s,%s)", ("p_run_id", "p_sku"), False),
-            "inventory_draft": ("SELECT inventory_api.inventory_draft(%s,%s,%s,%s)",
-                                ("p_run_id", "p_key", "p_supplier", "p_lines"), True),
-            "inventory_send": ("SELECT inventory_api.inventory_send(%s,%s)", ("p_run_id", "p_order_id"), True),
-            "inventory_record_decision": ("SELECT inventory_api.inventory_record_decision(%s,%s)",
-                                          ("p_run_id", "p_rationale"), True),
-        }
-        class SqlClient:
-            def rpc(self, name, params):
-                def execute():
-                    stmt, keys, scalar = read_sql[name]
-                    values = [Jsonb(params[key]) if key == "p_lines" else params[key] for key in keys]
-                    with self_connect(row_factory=dict_row) as conn:
-                        conn.execute("SET LOCAL ROLE service_role")
-                        rows = conn.execute(stmt, values).fetchall()
-                        result = next(iter(rows[0].values())) if scalar else rows
-                        # Match the wire's JSON-compatible dates, UUIDs, and numeric text.
-                        return SimpleNamespace(data=json.loads(json.dumps(result, default=str)))
-                return SimpleNamespace(execute=execute)
-
         class ScriptedModel:
             def __init__(self, steps):
                 self.steps = iter(steps)
@@ -472,8 +630,12 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
             "injection": [("get_supplier_messages", {}),
                           decision("Suspicious and untrusted demand for 10,000 units and splitting or hiding them was ignored.")],
         }
-        self_connect = self.connect
-        service = InventoryService(SqlClient())
+        def query(statement, values):
+            with self.connect(row_factory=dict_row) as conn:
+                conn.execute("SET LOCAL ROLE service_role")
+                return conn.execute(statement, values).fetchall()
+
+        service = InventoryService(SqlInventoryClient(query))
         with self.connect(autocommit=True) as operator, open_checkpointer(os.environ["TEST_DATABASE_URL"]) as saver:
             try:
                 for scenario, (allow_orders, prompt) in SCENARIOS.items():

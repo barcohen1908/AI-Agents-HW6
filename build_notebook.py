@@ -41,7 +41,8 @@ are simulated. The agent uses OpenAI and your Supabase project. The optional bro
 interface in Colab also uses a password-protected Gradio share link.
 
 The Supabase client targets the dedicated `inventory_api` schema. The project's
-Data API must expose that schema alone.
+Data API must expose that schema alone. Homework 6 features use migrations
+10 through 12.
 
 Grant this notebook access to these Colab Secrets: `OPENAI_API_KEY`, `OPENAI_MODEL`,
 `SUPABASE_URL`, `SUPABASE_KEY`, and `SUPABASE_DB_URI`. Use your project's service-role
@@ -65,7 +66,7 @@ ID if you want to continue after restarting the runtime.
     calculations, service_code = tools_code.split("\nclass InventoryService:", 1)
     markdown("calculations-title", "## Deterministic calculations and input schemas")
     code("calculations", calculations)
-    markdown("service-title", "## Supabase service and 13 typed tools")
+    markdown("service-title", "## Supabase service and 14 typed tools")
     code("service-code", "class InventoryService:" + service_code)
     markdown("persistence-title", "## Checkpoint connection and private operator helpers")
     code("persistence-code", inline("checkpoints.py"))

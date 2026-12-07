@@ -120,7 +120,7 @@ def build_inventory_ui(graph, service, database_uri, *, secrets=()):
                 scenario = gr.Textbox(label="Active scenario", interactive=False)
                 date = gr.Textbox(label="Simulated date", interactive=False)
                 budget = gr.Textbox(label="Remaining budget", interactive=False)
-                orders = gr.JSON(label="Orders for the active run")
+                orders = gr.JSON(label="Orders for the active run, including cancellations")
                 refresh = gr.Button("Refresh")
                 with gr.Accordion("Simulation controls", open=False):
                     choice = gr.Dropdown(list(SCENARIOS), label="Scenario to reset")

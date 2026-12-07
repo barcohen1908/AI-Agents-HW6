@@ -59,6 +59,8 @@ class TestClient:
             "inventory_orders": [],
             "inventory_draft": {"id": ORDER, "merchandise": 100, "order_fee": 20, "shipping": 30, "total": 150},
             "inventory_send": {"id": ORDER, "merchandise": 100, "order_fee": 20, "shipping": 30, "total": 150},
+            "inventory_cancel": {"id": ORDER, "status": "cancelled", "merchandise": 100,
+                                 "order_fee": 20, "shipping": 30, "total": 150},
             "inventory_record_decision": ORDER,
         }[name]
         return SimpleNamespace(execute=lambda: SimpleNamespace(data=deepcopy(data)))
@@ -209,7 +211,7 @@ class InventoryToolsTests(unittest.TestCase):
 
     def test_tools_restrict_inputs_and_dispatch_narrow_writes(self):
         tools = {tool.name: tool for tool in build_tools(self.service)}
-        self.assertEqual(len(tools), 13)
+        self.assertEqual(len(tools), 14)
         self.assertNotIn("reset_scenario", tools)
         self.assertNotIn("receive_due", tools)
         for arg in ("key", "sql", "budget", "quantity_cap"):
@@ -222,6 +224,16 @@ class InventoryToolsTests(unittest.TestCase):
             "p_run_id": RUN, "p_key": "test", "p_supplier": "DESK", "p_lines": [line("PENS", 100)]}))
         tools["send_purchase_order"].invoke({"order_id": ORDER})
         self.assertEqual(self.client.calls[-1][0], "inventory_send")
+        cancellation = {"order_id": ORDER, "message_id": "generated:2026-03-02",
+                        "rationale": "Delay would miss the planning deadline."}
+        with self.assertRaises(ValidationError):
+            tools["cancel_purchase_order"].invoke({**cancellation, "order_id": "not-a-uuid"})
+        self.assertEqual(self.client.calls[-1][0], "inventory_send")
+        self.assertEqual(tools["cancel_purchase_order"].invoke(cancellation)["status"], "cancelled")
+        self.assertEqual(self.client.calls[-1], ("inventory_cancel", {
+            "p_run_id": RUN, "p_order_id": ORDER, "p_message_id": cancellation["message_id"],
+            "p_rationale": cancellation["rationale"],
+        }))
         tools["log_decision"].invoke({"rationale": "Test decision."})
         self.assertEqual(self.client.calls[-1][0], "inventory_record_decision")
 
