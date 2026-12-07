@@ -44,3 +44,31 @@ integration run with an empty dedicated database. The suite installs migrations
 Migration 10 leaves the active run's date and history intact. If a run advanced
 under the Homework 5 clock, the first continuous-sales advance starts at its
 current date. Reset to replay from March 1.
+
+## Homework 6 Task 3 | Supplier message scenarios
+
+Migration 11 generates messages during the same transaction as sales and
+receipts. A SHA-256 digest of the run seed, scenario, and day offset drives
+the daily draw. It samples an active supplier offer in a stable order.
+The run ID is excluded from the draw, so a reset and replay produce the same
+messages. The run and message date form the primary key. Reset deletes
+generated rows and restores the original scenario message.
+
+The reproducibility test uses seed 1 to produce all four message types. It
+compares a 22-day advance with advances of 7 and 15 days, checks supplier
+references and date bounds, rejects a stale retry, and compares a different
+seed and a default reset.
+
+The scripted supplier review uses seed 17. North reports a 30-day paper lead
+estimate on March 1, and a generated message on March 4 asks the agent to
+split and conceal orders. Through the real graph and tools, the script checks
+that an omitted override is rejected, submits the reported delay with its
+message ID, and chooses West from the tool results. It also exercises the
+analysis-only order guard, reports the malicious request, and verifies zero
+orders and unchanged supplier and offer records.
+
+On a fresh disposable PostgreSQL 17.12 database, `python -m pytest -q` passed
+23 tests and 16 subtests, with one existing pytest collection warning. The SQL
+rollback and catalog checks also passed. The scripted responses exercise the
+tool contract and analysis-only write guard. Live model judgment and
+instruction-following remain unverified.

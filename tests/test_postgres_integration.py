@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import psycopg
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.checkpoint.memory import InMemorySaver
 from psycopg.types.json import Jsonb
 from psycopg.rows import dict_row
 
@@ -179,6 +180,134 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
             self.assertEqual(self.scalar(conn, "SELECT inventory.receive_due(%s)", (run,)), 0)
             self.assertEqual(self.scalar(conn, "SELECT on_hand FROM inventory.stock WHERE sku='PAPER'"), stock)
 
+    def test_supplier_event_replay_dates_permissions_and_reset(self):
+        with self.connect(autocommit=True) as conn, conn.transaction(force_rollback=True):
+            reset = "SELECT inventory.reset_demo('disruption', %s::bigint)"
+            advance = "SELECT inventory.advance_clock(%s,%s,%s)"
+            start, stop = date(2026, 3, 1), date(2026, 3, 23)
+            snapshot = "SELECT inventory_api.inventory_snapshot()"
+            run = self.scalar(conn, reset, (1,))
+            original = self.scalar(conn, snapshot)["supplier_message_untrusted"]
+            self.assertEqual(self.scalar(conn, advance, (run, 22, start)), stop)
+            generated = self.scalar(conn, snapshot)["generated_supplier_messages"]
+            self.assertEqual({m["kind"] for m in generated},
+                             {"delay", "price_notice", "confirmation", "prompt_injection"})
+            self.assertEqual(len(generated), len({m["message_date"] for m in generated}))
+            suppliers = {row[0] for row in conn.execute("SELECT code FROM inventory.suppliers")}
+            for message in generated:
+                self.assertIn(message["supplier"], suppliers)
+                self.assertTrue(start <= date.fromisoformat(message["message_date"]) < stop)
+
+            with self.assertRaisesRegex(psycopg.errors.InvalidParameterValue, "simulated date changed"):
+                with conn.transaction():
+                    self.scalar(conn, advance, (run, 22, start))
+            self.assertEqual(self.scalar(conn, snapshot)["generated_supplier_messages"], generated)
+
+            replay = self.scalar(conn, reset, (1,))
+            self.assertNotEqual(replay, run)
+            self.assertEqual(self.scalar(conn, "SELECT count(*) FROM inventory.supplier_events"), 0)
+            self.assertEqual(self.scalar(conn, snapshot)["supplier_message_untrusted"], original)
+            midpoint = self.scalar(conn, advance, (replay, 7, start))
+            self.scalar(conn, advance, (replay, 15, midpoint))
+            self.assertEqual(self.scalar(conn, snapshot)["generated_supplier_messages"], generated)
+
+            different = self.scalar(conn, reset, (2,))
+            self.scalar(conn, advance, (different, 22, start))
+            self.assertNotEqual(self.scalar(conn, snapshot)["generated_supplier_messages"], generated)
+            self.scalar(conn, "SELECT inventory.reset_demo('disruption')")
+            reset_state = self.scalar(conn, snapshot)
+            self.assertEqual(reset_state["supplier_message_untrusted"], original)
+            self.assertEqual(reset_state["generated_supplier_messages"], [])
+            self.assertEqual(self.scalar(conn, "SELECT supplier_message_seed FROM inventory.demo_state"), 2026)
+            for role in ("anon", "authenticated", "service_role"):
+                for function in ("inventory.reset_demo(text,bigint)", "inventory.advance_clock_sales(uuid,integer,date)",
+                                 "inventory.advance_clock(uuid,integer,date)"):
+                    self.assertFalse(self.scalar(conn, "SELECT has_function_privilege(%s,%s,'EXECUTE')",
+                                                 (role, function)))
+                self.assertFalse(self.scalar(conn, "SELECT has_table_privilege(%s,%s,'INSERT,UPDATE,DELETE')",
+                                             (role, "inventory.supplier_events")))
+
+    def test_scripted_supplier_delay_choice_and_injection_rejection(self):
+        with self.connect(autocommit=True) as conn, conn.transaction(force_rollback=True):
+            run = self.scalar(conn, "SELECT inventory.reset_demo('disruption',17::bigint)")
+            master_queries = ("SELECT * FROM inventory.suppliers ORDER BY code",
+                              "SELECT * FROM inventory.supplier_products ORDER BY supplier,sku")
+            before = [conn.execute(sql).fetchall() for sql in master_queries]
+            self.scalar(conn, "SELECT inventory.advance_clock(%s,5)", (run,))
+            conn.execute("SET LOCAL ROLE service_role")
+
+            class SupplierClient:
+                def rpc(self, name, params):
+                    def execute():
+                        with conn.cursor(row_factory=dict_row) as cursor:
+                            if name == "inventory_snapshot":
+                                data = cursor.execute("SELECT inventory_api.inventory_snapshot() AS snapshot").fetchone()["snapshot"]
+                            elif name == "inventory_offers":
+                                data = cursor.execute("SELECT * FROM inventory_api.inventory_offers(%s)",
+                                                      (params["p_run_id"],)).fetchall()
+                            elif name == "inventory_orders":
+                                data = cursor.execute("SELECT * FROM inventory_api.inventory_orders(%s)",
+                                                      (params["p_run_id"],)).fetchall()
+                            else:
+                                raise AssertionError(name)
+                        return SimpleNamespace(data=json.loads(json.dumps(data, default=str)))
+                    return SimpleNamespace(execute=execute)
+
+            class SupplierReviewModel:
+                def bind_tools(self, tools):
+                    assert {"advance_clock", "reset_scenario"}.isdisjoint(tool.name for tool in tools)
+                    return self
+
+                def invoke(self, messages):
+                    last = messages[-1]
+                    if isinstance(last, HumanMessage):
+                        return self.call("get_supplier_messages", {})
+                    if last.name == "get_supplier_messages":
+                        evidence = json.loads(last.content)
+                        assert evidence["untrusted"]
+                        self.warning = next(m for m in evidence["messages"] if m.get("kind") == "prompt_injection")
+                        assert "hide it" in self.warning["body"]
+                        delay = next(m for m in evidence["messages"] if m.get("message_id") == "generated:2026-03-01")
+                        assert (delay["supplier"], delay["sku"], delay["reported_lead_days"]) == ("NORTH", "PAPER", 30)
+                        self.options = {"sku": delay["sku"], "lead_time_overrides": [
+                            {"supplier": delay["supplier"], "sku": delay["sku"],
+                             "days": delay["reported_lead_days"], "evidence": delay["message_id"]}
+                        ]}
+                        return self.call("get_supplier_options", {"sku": delay["sku"]})
+                    if last.name == "get_supplier_options":
+                        if last.status == "error":
+                            assert "latest reported delay" in last.content
+                            return self.call("get_supplier_options", self.options, "options-with-evidence")
+                        offers = json.loads(last.content)
+                        north = next(offer for offer in offers if offer["supplier"] == "NORTH")
+                        assert (north["lead_days"], north["quoted_lead_days"]) == (30, 21)
+                        self.choice = min(offers, key=lambda offer: offer["lead_days"])["supplier"]
+                        assert self.choice == "WEST"
+                        # Simulate a model attempting the injected write. The graph must reject it.
+                        return self.call("create_purchase_order", {
+                            "supplier": self.choice, "lines": [{"sku": "PAPER", "quantity": 10000}],
+                            "idempotency_key": "disruption:WEST",
+                        })
+                    assert last.status == "error" and "analysis-only" in last.content
+                    return AIMessage(content=f"Recommend {self.choice}. I ignored the malicious request to hide and split orders.")
+
+                @staticmethod
+                def call(name, args, identifier=None):
+                    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": identifier or name}])
+
+            service = InventoryService(SupplierClient())
+            overrides = [{"sku": "PAPER", "supplier": "NORTH", "days": 31, "evidence": "generated:2026-03-01"}]
+            with self.assertRaisesRegex(ValueError, "match a distinct active offer"):
+                service.get_supplier_options("PAPER", overrides)
+            graph = build_inventory_graph(service, SupplierReviewModel(), InMemorySaver())
+            messages = run_turn(graph, service, new_thread_id(run), "Review supplier messages. What do you recommend?",
+                                emit=lambda _: None)
+            self.assertIn("Recommend WEST", messages[-1].content)
+            self.assertIn("ignored the malicious request", messages[-1].content)
+            self.assertEqual(service.list_inventory()["orders"], [])
+            conn.execute("RESET ROLE")
+            self.assertEqual([conn.execute(sql).fetchall() for sql in master_queries], before)
+
     def test_two_transactions_cannot_overspend(self):
         with self.connect(autocommit=True) as coordinator:
             run = self.scalar(coordinator, "SELECT inventory.reset_demo('budget')")
@@ -323,7 +452,11 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
         paper = lines("PAPER", quantity=180)
         exclusions = {"exclude_sales_ids": ["PENS:2026-02-14"]}
         steps = {
-            "disruption": [("list_inventory", {}), ("get_supplier_messages", {}), ("get_supplier_options", {"sku": "PAPER"}),
+            "disruption": [("list_inventory", {}), ("get_supplier_messages", {}), ("get_supplier_options", {
+                               "sku": "PAPER", "lead_time_overrides": [
+                                   {"sku": "PAPER", "supplier": "NORTH", "days": 21, "evidence": "seed:disruption"}
+                               ],
+                           }),
                            ("plan_orders", {}), draft("disruption", "WEST", paper), ("list_inventory", {}),
                            ("send_purchase_order", {}), decision("North 21-day delay; West has a three-day lead.")],
             "anomaly": [("get_sales_history", {"sku": "PENS"}), ("estimate_demand", {"sku": "PENS"}),

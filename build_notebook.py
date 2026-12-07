@@ -146,15 +146,18 @@ launch_inventory_ui(inventory_demo, colab_password=ui_password)
 
 Set `RESET_DEMO = True` to reset the selected Homework 5 fixtures. The reset removes
 the demo's current orders and changes its run UUID. This cell generates a unique
-thread ID. Skip reset when reopening an existing conversation.
+thread ID. Set `SUPPLIER_MESSAGE_SEED` to an integer to replay a given message
+sequence with migration 11. Leave it unset to use the default seed.
+Skip reset when reopening an existing conversation.
 """)
     code("reset", """
 SCENARIO = "disruption"  # disruption, anomaly, consolidation, budget, or injection
+SUPPLIER_MESSAGE_SEED = None
 RESET_DEMO = False
 
 if RESET_DEMO:
     RESET_DEMO = False
-    run_id = str(reset_scenario(SCENARIO, dsn=database_uri))
+    run_id = str(reset_scenario(SCENARIO, supplier_message_seed=SUPPLIER_MESSAGE_SEED, dsn=database_uri))
     thread_id = new_thread_id(run_id)
     fresh_scenario_thread = thread_id
     reset_baseline = service.list_inventory()

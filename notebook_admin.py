@@ -18,9 +18,14 @@ def _operator_call(statement, args, dsn):
         raise RuntimeError("Operator outcome is unconfirmed. Inspect the current run and clock before retrying.") from None
 
 
-def reset_scenario(scenario: Scenario, *, dsn: str | None = None) -> UUID:
+def reset_scenario(scenario: Scenario, *, supplier_message_seed: int | None = None,
+                   dsn: str | None = None) -> UUID:
     """Restore the selected demo fixtures and return the new run UUID."""
     value = TypeAdapter(Scenario).validate_python(scenario)
+    if supplier_message_seed is not None:
+        if type(supplier_message_seed) is not int or not -(2**63) <= supplier_message_seed < 2**63:
+            raise ValueError("Provide a signed 64-bit supplier message seed.")
+        return _operator_call("SELECT inventory.reset_demo(%s,%s::bigint)", (value, supplier_message_seed), dsn)
     return _operator_call("SELECT inventory.reset_demo(%s)", (value,), dsn)
 
 

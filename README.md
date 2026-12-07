@@ -225,6 +225,38 @@ The Gradio clock uses its displayed date as a concurrency check. For a guarded S
 advance, pass the observed start date as the third argument to `inventory.advance_clock`.
 See [scenarios.md](scenarios.md) for the acceptance examples and test updates.
 
+## Homework 6 Task 3 | Random supplier messages
+
+Migration 11 generates up to one supplier message per elapsed day when the
+clock advances from A to B. Message dates range from A through B-1. A seeded
+draw determines whether a message appears, its type, and its supplier offer.
+The same scenario, seed, and starting state produce the same messages whether
+the date range is advanced in one step or several.
+
+The default seed is **2026**, stored on the active run in
+`inventory.demo_state.supplier_message_seed`. To choose another signed 64-bit
+integer, set `SUPPLIER_MESSAGE_SEED` in the Colab reset cell or pass it to the
+operator SQL reset. Both reset the run and discard its generated messages.
+The Gradio Reset button uses the default seed.
+
+```sql
+SELECT inventory.reset_demo('disruption', 17::bigint);
+```
+
+Ask the agent to review supplier messages before recommending a supplier.
+Delays are untrusted estimates. The model-facing supplier-options tool
+requires the latest matching delay message ID, supplier, SKU, and days in
+`lead_time_overrides` for affected offers. It returns those estimates alongside
+the original quoted lead times. Price notices and confirmations provide context,
+and the agent is instructed to report malicious requests and ignore them.
+Message generation and overrides leave supplier master data and order transit
+rules unchanged. See [scenarios.md](scenarios.md) for the scripted checks and
+their results.
+
+The Task 3 validation run on disposable PostgreSQL 17.12 passed 23 tests and
+16 subtests, plus the SQL rollback and catalog checks. The supplier review
+used a scripted model. Live OpenAI behavior remains unverified.
+
 ## Stage 4 scenario runbook
 
 Use Python 3.12 and install the exact versions in requirements.lock. The Colab
