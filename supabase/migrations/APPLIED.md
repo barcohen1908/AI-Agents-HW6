@@ -11,3 +11,6 @@
 | 20261130192040 | inventory_stage3_orders_rpc | 07_inventory_orders_rpc.sql |
 | 20261130202031 | inventory_api_schema | 08_inventory_api_schema.sql |
 | 20261130202036 | inventory_api_exposure | 09_inventory_api_exposure.sql |
+| 20261207204049 | inventory_continuous_sales | 10_inventory_continuous_sales.sql |
+| 20261207204122 | inventory_supplier_events | 11_inventory_supplier_events.sql |
+| 20261207204201 | inventory_cancel_purchase_order | 12_inventory_cancel_purchase_order.sql |
