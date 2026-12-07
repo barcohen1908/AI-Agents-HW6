@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 NOTEBOOK = ROOT / "Inventory_Agent_Colab.ipynb"
-LOCAL_MODULES = {"inventory_tools", "inventory_agent", "inventory_scenarios", "checkpoints", "notebook_admin"}
+LOCAL_MODULES = {"inventory_tools", "inventory_agent", "inventory_scenarios", "checkpoints", "notebook_admin", "inventory_ui"}
 
 
 def inline(filename):
@@ -37,8 +37,8 @@ def notebook():
 
 Run the setup and application cells first. The exercise uses the Stage 1–3 migrations
 in your selected Supabase project and a Python 3.12 runtime. All purchasing and delivery
-are simulated. The only network services used by the application code are OpenAI and
-your Supabase project.
+are simulated. The agent uses OpenAI and your Supabase project. The optional browser
+interface in Colab also uses a password-protected Gradio share link.
 
 The Supabase client targets the dedicated `inventory_api` schema. The project's
 Data API must expose that schema alone.
@@ -74,6 +74,8 @@ ID if you want to continue after restarting the runtime.
     code("graph-code", inline("inventory_agent.py"))
     markdown("scenarios-title", "## Scenario prompts and acceptance checks")
     code("scenarios-code", inline("inventory_scenarios.py"))
+    markdown("ui-title", "## Gradio manager interface")
+    code("ui-code", inline("inventory_ui.py"))
 
     markdown("connect-title", """
 ## Open the graph session
@@ -98,6 +100,9 @@ def colab_secret(name):
 
 
 if globals().get("connections") is not None:
+    if globals().get("inventory_demo") is not None:
+        inventory_demo.close()
+        inventory_demo = None
     connections.close()
 connections = None
 supabase_url = colab_secret("SUPABASE_URL")
@@ -118,6 +123,23 @@ with ExitStack() as opening:
     connections = opening.pop_all()
 
 emit("Supabase, checkpoint version, and OpenAI tool calling verified.")
+""")
+    markdown("ui-launch-title", """
+## Launch the Homework 6 browser interface
+
+After opening the graph session, grant this notebook access to an
+`INVENTORY_UI_PASSWORD` Colab Secret. Run the cell below and open the Gradio link.
+Sign in as `manager`. Keep the link and password private. Reloading that link
+restores the current conversation while the Gradio server is running.
+""")
+    code("ui-launch", """
+if globals().get("inventory_demo") is not None:
+    inventory_demo.close()
+ui_password = _config_value("INVENTORY_UI_PASSWORD")
+inventory_demo = build_inventory_ui(
+    graph, service, database_uri, secrets=(supabase_key, openai_key, ui_password)
+)
+launch_inventory_ui(inventory_demo, colab_password=ui_password)
 """)
     markdown("reset-title", """
 ## Reset one scenario
@@ -252,6 +274,9 @@ CLOSE_CONNECTIONS = False
 
 if CLOSE_CONNECTIONS and connections is not None:
     CLOSE_CONNECTIONS = False
+    if globals().get("inventory_demo") is not None:
+        inventory_demo.close()
+        inventory_demo = None
     connections.close()
     connections = None
     emit("Connections closed. Your thread remains in PostgreSQL.")

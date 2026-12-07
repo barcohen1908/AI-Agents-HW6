@@ -152,13 +152,18 @@ def build_inventory_graph(service: InventoryService, model, checkpointer):
     return builder.compile(checkpointer=checkpointer)
 
 
+def create_inventory_model(api_key: str, model_name: str):
+    """Configure the model without making an API request."""
+    return ChatOpenAI(model=model_name, api_key=api_key, use_responses_api=True,
+                      timeout=45, max_retries=1, store=False,
+                      include=["reasoning.encrypted_content"], output_version="responses/v1")
+
+
 def create_validated_model(api_key: str, model_name: str, service: InventoryService):
     """Make one harmless tool-call probe before enabling an OpenAI model."""
     model = None
     try:
-        model = ChatOpenAI(model=model_name, api_key=api_key, use_responses_api=True,
-                           timeout=45, max_retries=1, store=False,
-                           include=["reasoning.encrypted_content"], output_version="responses/v1")
+        model = create_inventory_model(api_key, model_name)
         tools = build_tools(service)
         reply = model.bind_tools(tools, tool_choice="list_inventory").invoke([
             HumanMessage(content="For this tool-calling capability check, call list_inventory with no arguments.")

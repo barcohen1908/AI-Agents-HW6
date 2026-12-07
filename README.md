@@ -175,6 +175,41 @@ the inline application from a separate directory with a scripted model. With an
 explicit empty `TEST_DATABASE_URL`, it also closes and reopens the PostgreSQL
 checkpointer and verifies that the same thread restores prior tool messages.
 
+## Homework 6 Task 1 | Gradio manager interface
+
+Use Python 3.12 and the existing migrated Supabase demo. Set
+`OPENAI_API_KEY`, `OPENAI_MODEL`, `SUPABASE_URL`, `SUPABASE_KEY`, and
+`SUPABASE_DB_URI` in the environment. Use the service-role API key and the
+SSL session-pooler URI described above. Start the local browser interface with
+
+```sh
+python -m pip install -r requirements.lock
+python inventory_ui.py
+```
+
+Open the loopback URL printed by Gradio. Local launch uses no public sharing
+link and sends no model request until you submit a message. Check **Allow simulated
+order writes for this message** only for explicit replenishment requests.
+In **Simulation controls**, select a scenario before resetting it, or enter
+1–365 whole days to advance the clock. Reset replaces the shared demo run and
+removes its orders. Clock advancement changes the date and leaves order receipt
+to the existing notebook action. The date, budget, and orders refresh after each
+message and administrative action.
+
+To launch in Colab, run the existing setup and **Open the graph session** cells
+in [Inventory_Agent_Colab.ipynb](Inventory_Agent_Colab.ipynb). The graph session
+cell makes a live OpenAI capability probe. Add a strong `INVENTORY_UI_PASSWORD`
+to Colab Secrets, grant notebook access, then run the Gradio launch cell. Open
+the generated link and sign in as `manager` with that password. Use this authenticated
+link for a single manager and keep it private.
+
+Reloading the same Gradio URL in the same browser profile restores the thread
+while the server is running. The browser retains the thread ID and PostgreSQL
+stores the transcript. Clearing browser storage, restarting the Gradio server,
+or resetting the scenario can start a new conversation in the UI. A failed
+action may have reached the database. Use **Refresh** to check the active
+run, date, and orders before retrying.
+
 ## Stage 4 scenario runbook
 
 Use Python 3.12 and install the exact versions in requirements.lock. The Colab
