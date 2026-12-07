@@ -141,14 +141,18 @@ assert ui.refresh(fresh)[1] == sent[1]
 assert len(follow_up.inputs) == 1
 
 with patch.object(application, "advance_clock") as advance:
-    ui.advance(fresh, 1.5)
+    ui.advance(fresh, 1.5, "2026-03-01")
     advance.assert_not_called()
     advanced_inventory = service.list_inventory() | {"date": "2026-03-04"}
     with patch.object(service, "list_inventory", side_effect=[service.list_inventory(), advanced_inventory]):
-        advanced = ui.advance(fresh, 3.0)
-    advance.assert_called_once_with(RUN, 3, dsn=dsn)
+        advanced = ui.advance(fresh, 3.0, "2026-03-01")
+    advance.assert_called_once_with(RUN, 3, expected_date="2026-03-01", dsn=dsn)
     assert advanced[3] == "2026-03-04"
     assert advanced[1] == sent[1]
+    with patch.object(service, "list_inventory", return_value=advanced_inventory):
+        stale = ui.advance(fresh, 3.0, "2026-03-01")
+    assert "Clock unchanged" in stale[6]
+    assert advance.call_count == 1
 
 with patch.object(application, "reset_scenario") as reset:
     ui.reset(fresh, "unknown")

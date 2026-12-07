@@ -78,10 +78,9 @@ BEGIN
     IF inventory.receive_due(run) <> 0 OR inventory.advance_clock(run,3) <> DATE '2026-03-04' THEN
       RAISE EXCEPTION 'Clock or early receipt failed';
     END IF;
-    IF inventory.receive_due(run) <> 1 THEN RAISE EXCEPTION 'Due order was not received'; END IF;
-    IF inventory.receive_due(run) <> 0 OR (SELECT on_hand FROM inventory.stock WHERE sku='PENS') <> 270
-       OR (SELECT on_hand FROM inventory.stock WHERE sku='NOTEBOOKS') <> 142
-       OR (SELECT on_hand FROM inventory.stock WHERE sku='MARKERS') <> 132 THEN
+    IF inventory.receive_due(run) <> 0 OR (SELECT on_hand FROM inventory.stock WHERE sku='PENS') <> 239
+       OR (SELECT on_hand FROM inventory.stock WHERE sku='NOTEBOOKS') <> 117
+       OR (SELECT on_hand FROM inventory.stock WHERE sku='MARKERS') <> 113 THEN
       RAISE EXCEPTION 'Receipt retry or stock delta mismatch';
     END IF;
     IF EXISTS (SELECT FROM jsonb_array_elements(public.inventory_snapshot()->'products') p

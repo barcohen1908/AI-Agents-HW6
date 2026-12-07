@@ -25,15 +25,18 @@ def reset_scenario(scenario: Scenario, *, dsn: str | None = None) -> UUID:
 
 
 def receive_due(run_id: UUID | str, *, dsn: str | None = None) -> int:
-    """Receive due orders after the operator has separately advanced the clock."""
+    """Reconcile outstanding due orders on the current day."""
     return _operator_call("SELECT inventory.receive_due(%s)", (UUID(str(run_id)),), dsn)
 
 
-def advance_clock(run_id: UUID | str, days: int, *, dsn: str | None = None):
-    """Advance the simulation without receiving orders automatically."""
+def advance_clock(run_id: UUID | str, days: int, *, expected_date=None, dsn: str | None = None):
+    """Process sales and receipts, optionally rejecting a stale starting date."""
     if type(days) is not int or not 1 <= days <= 365:
         raise ValueError("Advance by 1 to 365 whole days.")
-    return _operator_call("SELECT inventory.advance_clock(%s,%s)", (UUID(str(run_id)), days), dsn)
+    run = UUID(str(run_id))
+    if expected_date is None:
+        return _operator_call("SELECT inventory.advance_clock(%s,%s)", (run, days), dsn)
+    return _operator_call("SELECT inventory.advance_clock(%s,%s,%s::date)", (run, days, expected_date), dsn)
 
 
 def north_paper_master_lead(*, dsn: str | None = None) -> int:

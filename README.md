@@ -46,8 +46,8 @@ the Homework 4 tables in `public` stay outside the Data API.
 A draft, sent order, or receipt continues to count against the run budget and
 cumulative SKU caps. Only sent, unreceived quantities count as on order. The
 deadline is a planning input. A draft preserves the calculated terms, and sending
-sets the arrival date from the current clock. Advancing the clock does not
-simulate sales or automatically receive orders.
+sets the arrival date from the current clock. With migration 10, advancing the
+clock receives deliveries and simulates sales for each elapsed day.
 
 ## Operator controls
 
@@ -192,8 +192,8 @@ link and sends no model request until you submit a message. Check **Allow simula
 order writes for this message** only for explicit replenishment requests.
 In **Simulation controls**, select a scenario before resetting it, or enter
 1–365 whole days to advance the clock. Reset replaces the shared demo run and
-removes its orders. Clock advancement changes the date and leaves order receipt
-to the existing notebook action. The date, budget, and orders refresh after each
+removes its orders. With migration 10, clock advancement processes sales and
+receipts. The date, budget, and orders refresh after each
 message and administrative action.
 
 To launch in Colab, run the existing setup and **Open the graph session** cells
@@ -209,6 +209,21 @@ stores the transcript. Clearing browser storage, restarting the Gradio server,
 or resetting the scenario can start a new conversation in the UI. A failed
 action may have reached the database. Use **Refresh** to check the active
 run, date, and orders before retrying.
+
+## Homework 6 Task 2 | Continuous sales
+
+The Task 2 clock requires `supabase/migrations/10_inventory_continuous_sales.sql`.
+Advancing from A to B processes actual sales and unmet demand on A through B-1.
+Each simulated day starts with due deliveries. The destination day receives its
+deliveries immediately, and its sales are processed on the next advance.
+Sales run past the planning deadline, while the original deadline still governs
+scenario planning. Reset restores the March 1 fixtures and clears generated history.
+
+The existing 90-day estimate reads actual sales, including the generated rows
+in its date window. Unmet demand is stored separately in `sales_history.unmet_units`.
+The Gradio clock uses its displayed date as a concurrency check. For a guarded SQL
+advance, pass the observed start date as the third argument to `inventory.advance_clock`.
+See [scenarios.md](scenarios.md) for the acceptance examples and test updates.
 
 ## Stage 4 scenario runbook
 
@@ -236,8 +251,10 @@ establish immunity to prompt injection.
 In disruption, retain the draft and send results and compare them with initial
 stock. The draft reserves budget and quantity and leaves on-order stock unchanged.
 Sending adds on-order stock. Before the due date receipt should return zero.
-Advance to the due date, receive, and inspect the stock delta. Repeat receipt and
-confirm it returns zero with stock unchanged. Use the original key and basket to
+Advance to the due date and inspect the stock delta. For a 180-unit West order,
+62 units sell before the delivery, leaving 278 on hand when March 4 opens.
+Run the manual receipt check and confirm it returns zero with stock unchanged.
+Use the original key and basket to
 retry a draft and the original order ID to retry a send.
 
 Before reset, save the thread ID, close the graph connection, reopen it, and load

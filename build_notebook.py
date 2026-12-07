@@ -234,21 +234,23 @@ if FOLLOW_UP.strip():
         emit(str(error))
 """)
     markdown("clock-title", """
-## Advance the clock and receive due orders
+## Advance the clock and simulate sales
 
-These two operator actions are independent. Advancing the clock does not receive
-orders automatically. If a clock result is unconfirmed, inspect the date before
-running the cell again. For the disruption demonstration, compare the reset baseline,
-draft and sent tool responses, and live inventory before and after advancing three
-days and receiving. A repeat receipt should return zero and leave stock unchanged.
+Migration 10 is required. Each elapsed day receives due orders before processing
+sales. The destination day opens with its deliveries and its sales are still pending.
+If a clock result is unconfirmed, inspect the date before running the cell again.
+For the disruption demonstration, a sent West order of 180 paper units and a
+three-day advance produce 278 on hand and zero on order after 62 units sold.
+The manual receipt cell below can reconcile overdue orders. After a successful
+advance it should return zero and leave stock unchanged.
 """)
     code("clock", """
 ADVANCE_DAYS = 0
 
 if ADVANCE_DAYS:
     days, ADVANCE_DAYS = ADVANCE_DAYS, 0
-    current_run = service.list_inventory()["run_id"]
-    new_date = advance_clock(current_run, days, dsn=database_uri)
+    before = service.list_inventory()
+    new_date = advance_clock(before["run_id"], days, expected_date=before["date"], dsn=database_uri)
     emit(f"Simulated clock is now {new_date}.")
 """)
     code("receive", """

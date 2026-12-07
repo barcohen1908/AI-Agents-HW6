@@ -92,14 +92,14 @@ class InventoryUI:
             return self.refresh(thread_id, "Reset outcome unconfirmed. Check the active run before retrying.")
         return self.refresh(None, "Scenario reset. Started a new conversation.")
 
-    def advance(self, thread_id, days):
+    def advance(self, thread_id, days, expected_date):
         if type(days) not in (int, float) or not 1 <= days <= 365 or days != int(days):
             return self.refresh(thread_id, "Enter 1 to 365 whole days.")
         try:
-            run_id = self.service.list_inventory()["run_id"]
-            if not self.belongs_to_run(thread_id, run_id):
+            current = self.service.list_inventory()
+            if not self.belongs_to_run(thread_id, current["run_id"]) or current["date"] != expected_date:
                 return self.refresh(thread_id, "Clock unchanged. Review the active run before advancing.")
-            advance_clock(run_id, int(days), dsn=self.database_uri)
+            advance_clock(current["run_id"], int(days), expected_date=expected_date, dsn=self.database_uri)
         except Exception:
             return self.refresh(thread_id, "Clock outcome unconfirmed. Check the date before retrying.")
         return self.refresh(thread_id, "Clock advanced.")
@@ -136,7 +136,7 @@ def build_inventory_ui(graph, service, database_uri, *, secrets=()):
         gr.on([send.click, prompt.submit], ui.send, [thread, prompt, allow_orders],
               [*outputs, prompt, allow_orders], **event)
         reset.click(ui.reset, [thread, choice], outputs, **event)
-        advance.click(ui.advance, [thread, days], outputs, **event)
+        advance.click(ui.advance, [thread, days, date], outputs, **event)
     return demo
 
 

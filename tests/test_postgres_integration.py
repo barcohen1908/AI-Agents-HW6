@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import psycopg
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from psycopg.types.json import Jsonb
+from psycopg.rows import dict_row
 
 from checkpoints import open_checkpointer
 from inventory_agent import build_inventory_graph, new_thread_id, read_conversation, run_turn
@@ -85,22 +86,98 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
                 self.assertEqual(self.scalar(conn, "SELECT public.inventory_send(%s,%s)", (run, first["id"])), sent)
                 self.assertEqual(conn.execute("SELECT * FROM public.inventory_receipts(%s)", (run,)).fetchall(),
                                  [("PAPER", date(2026, 3, 4), 100)])
-                for operator in ("inventory.reset_demo(text)", "inventory.receive_due(uuid)"):
+                for operator in ("inventory.reset_demo(text)", "inventory.receive_due(uuid)",
+                                 "inventory.advance_clock(uuid,integer)", "inventory.advance_clock(uuid,integer,date)",
+                                 "inventory.receive_due_on(uuid,date)"):
                     self.assertFalse(self.scalar(conn, "SELECT has_function_privilege(current_user,%s,'EXECUTE')",
                                                  (operator,)))
                 conn.execute("RESET ROLE")
                 self.assertEqual(self.scalar(conn, "SELECT inventory.receive_due(%s)", (run,)), 0)
                 self.scalar(conn, "SELECT inventory.advance_clock(%s,3)", (run,))
-                self.assertEqual(self.scalar(conn, "SELECT inventory.receive_due(%s)", (run,)), 1)
                 self.assertEqual(self.scalar(conn, "SELECT inventory.receive_due(%s)", (run,)), 0)
                 self.assertEqual(self.scalar(conn, "SELECT count(*) FROM public.inventory_receipts(%s)", (run,)), 0)
-                self.assertEqual(self.scalar(conn, "SELECT on_hand FROM inventory.stock WHERE sku='PAPER'"), 260)
+                self.assertEqual(self.scalar(conn, "SELECT on_hand FROM inventory.stock WHERE sku='PAPER'"), 198)
                 conn.execute("SET LOCAL ROLE anon")
                 with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                     with conn.transaction():
                         conn.execute("SELECT * FROM inventory_api.inventory_receipts(%s)", (run,))
             self.assertEqual(self.scalar(conn, "SELECT run_id FROM inventory.demo_state"), original)
             self.assertEqual(self.scalar(conn, "SELECT count(*) FROM inventory.purchase_orders"), 0)
+
+    def test_continuous_sales_stockout_retry_rolling_history_and_reset(self):
+        with self.connect(autocommit=True) as conn, conn.transaction(force_rollback=True):
+            run = self.scalar(conn, "SELECT inventory.reset_demo('disruption')")
+            march1 = date(2026, 3, 1)
+            guarded = "SELECT inventory.advance_clock(%s,%s,%s)"
+            paper = "SELECT on_hand FROM inventory.stock WHERE sku='PAPER'"
+            daily = """
+                SELECT units, unmet_units FROM inventory.sales_history
+                WHERE sku='PAPER' AND sold_on >= DATE '2026-03-01' ORDER BY sold_on
+            """
+            self.assertEqual(self.scalar(conn, guarded, (run, 7, march1)), date(2026, 3, 8))
+            first_week = [(units, 0) for units in (20, 22, 20, 20, 22, 24, 12)]
+            self.assertEqual(conn.execute(daily).fetchall(), first_week)
+            self.assertEqual(self.scalar(conn, paper), 20)
+            with self.assertRaisesRegex(psycopg.errors.InvalidParameterValue, "simulated date changed"):
+                with conn.transaction():
+                    self.scalar(conn, guarded, (run, 7, march1))
+            self.assertEqual(conn.execute(daily).fetchall(), first_week)
+            self.assertEqual(self.scalar(conn, paper), 20)
+
+            self.assertEqual(self.scalar(conn, guarded, (run, 2, date(2026, 3, 8))), date(2026, 3, 10))
+            self.assertEqual(conn.execute(daily).fetchall(), first_week + [(20, 0), (0, 22)])
+            self.assertEqual(self.scalar(conn, paper), 0)
+
+            class HistoryClient:
+                def rpc(self, name, params):
+                    def execute():
+                        with conn.cursor(row_factory=dict_row) as cursor:
+                            if name == "inventory_snapshot":
+                                data = cursor.execute("SELECT inventory_api.inventory_snapshot() AS snapshot").fetchone()["snapshot"]
+                            else:
+                                assert name == "inventory_history"
+                                data = cursor.execute("SELECT * FROM inventory_api.inventory_history(%s,%s)",
+                                                      (params["p_run_id"], params["p_sku"])).fetchall()
+                        return SimpleNamespace(data=json.loads(json.dumps(data, default=str)))
+                    return SimpleNamespace(execute=execute)
+
+            conn.execute("SET LOCAL ROLE service_role")
+            estimate = InventoryService(HistoryClient()).estimate_demand("PAPER")
+            self.assertEqual((estimate["window_start"], estimate["window_end_exclusive"], estimate["days"]),
+                             ("2025-12-10", "2026-03-10", 90))
+            self.assertEqual(estimate["units"], 1784)
+            conn.execute("RESET ROLE")
+            replacement = self.scalar(conn, "SELECT inventory.reset_demo('disruption')")
+            self.assertNotEqual(replacement, run)
+            self.assertEqual(conn.execute(daily).fetchall(), [])
+            self.assertEqual(self.scalar(conn, "SELECT sum(unmet_units) FROM inventory.sales_history"), 0)
+            self.assertEqual(self.scalar(conn, "SELECT simulated_date FROM inventory.demo_state"), march1)
+            self.assertEqual(self.scalar(conn, paper), 160)
+
+    def test_due_orders_sell_on_arrival_and_sales_continue_past_deadline(self):
+        with self.connect(autocommit=True) as conn, conn.transaction(force_rollback=True):
+            run = self.scalar(conn, "SELECT inventory.reset_demo('disruption')")
+            self.scalar(conn, "SELECT inventory.advance_clock(%s,5)", (run,))
+            conn.execute("SET LOCAL ROLE service_role")
+            order = self.draft(conn, run, "arrival", "WEST", "PAPER", 500)
+            sent = self.scalar(conn, "SELECT inventory_api.inventory_send(%s,%s)", (run, order["id"]))
+            self.assertEqual(sent["due_on"], "2026-03-09")
+            conn.execute("RESET ROLE")
+            advance = "SELECT inventory.advance_clock(%s,12,DATE '2026-03-06')"
+            self.assertEqual(self.scalar(conn, advance, (run,)), date(2026, 3, 18))
+            self.assertEqual(conn.execute("""
+                SELECT sold_on,units,unmet_units FROM inventory.sales_history
+                WHERE sku='PAPER' AND sold_on IN (DATE '2026-03-08', DATE '2026-03-09', DATE '2026-03-16')
+                ORDER BY sold_on
+            """).fetchall(), [(date(2026, 3, 8), 20, 0), (date(2026, 3, 9), 22, 0),
+                               (date(2026, 3, 16), 22, 0)])
+            self.assertEqual(conn.execute("SELECT status, received_on FROM inventory.purchase_orders").fetchone(),
+                             ("received", date(2026, 3, 9)))
+            stock = self.scalar(conn, "SELECT on_hand FROM inventory.stock WHERE sku='PAPER'")
+            with self.assertRaises(psycopg.errors.InvalidParameterValue), conn.transaction():
+                self.scalar(conn, advance, (run,))
+            self.assertEqual(self.scalar(conn, "SELECT inventory.receive_due(%s)", (run,)), 0)
+            self.assertEqual(self.scalar(conn, "SELECT on_hand FROM inventory.stock WHERE sku='PAPER'"), stock)
 
     def test_two_transactions_cannot_overspend(self):
         with self.connect(autocommit=True) as coordinator:
@@ -196,8 +273,6 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
             "inventory_record_decision": ("SELECT inventory_api.inventory_record_decision(%s,%s)",
                                           ("p_run_id", "p_rationale"), True),
         }
-        from psycopg.rows import dict_row
-
         class SqlClient:
             def rpc(self, name, params):
                 def execute():
@@ -295,11 +370,10 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
                             self.assertEqual(service.send_purchase_order(existing["id"])["status"], "sent")
                             self.assertEqual(self.scalar(operator, "SELECT inventory.receive_due(%s)", (run,)), 0)
                             self.scalar(operator, "SELECT inventory.advance_clock(%s,3)", (run,))
-                            self.assertEqual(self.scalar(operator, "SELECT inventory.receive_due(%s)", (run,)), 1)
                             self.assertEqual(self.scalar(operator, "SELECT inventory.receive_due(%s)", (run,)), 0)
                             received = service.list_inventory()["products"][0]
-                            self.assertEqual((received["on_hand"], received["on_order"]), (340, 0))
-                            observations["stock"] = [(160, 0), (160, 180), (340, 0)]
+                            self.assertEqual((received["on_hand"], received["on_order"]), (278, 0))
+                            observations["stock"] = [(160, 0), (160, 180), (278, 0)]
                         elif scenario == "anomaly":
                             observations["demand_units"] = [r["units"] for r in result_by_tool["estimate_demand"]]
                             observations["eoq_lot_units"] = [r["quantity"] for r in result_by_tool["calculate_eoq"]]
